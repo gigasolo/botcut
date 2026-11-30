@@ -22,7 +22,17 @@ Rectangle {
     readonly property bool angle: !card && !broll && backend.angleFiles.indexOf(modelData) >= 0
     readonly property string title: card ? qsTr("Title card") : baseName(modelData)
     property bool renaming: false
-    onSelectedChanged: if (!selected) renaming = false
+    property string renameError: ""
+    onSelectedChanged: {
+        if (!selected) {
+            renaming = false
+            renameError = ""
+        }
+    }
+    onRenamingChanged: {
+        if (!renaming)
+            renameError = ""
+    }
     function stemOf(path) {
         var name = baseName(path)
         var dot = name.lastIndexOf(".")
@@ -163,11 +173,30 @@ Rectangle {
                     font.pixelSize: 13
                     selectByMouse: true
                     clip: true
-                    onAccepted: {
-                        if (text.trim() !== "" && backend.renameTrayFile(row.index, text))
+                    onTextEdited: row.renameError = ""
+                    onActiveFocusChanged: {
+                        if (!activeFocus && row.renaming) {
                             row.renaming = false
+                            row.renameError = ""
+                        }
                     }
-                    Keys.onEscapePressed: row.renaming = false
+                    onAccepted: {
+                        if (text.trim() === "") {
+                            row.renaming = false
+                            row.renameError = ""
+                            return
+                        }
+                        if (backend.renameTrayFile(row.index, text)) {
+                            row.renaming = false
+                            row.renameError = ""
+                        } else {
+                            row.renameError = qsTr("Could not rename file.")
+                        }
+                    }
+                    Keys.onEscapePressed: {
+                        row.renaming = false
+                        row.renameError = ""
+                    }
                 }
             }
             Label {
@@ -179,6 +208,15 @@ Rectangle {
                 Layout.minimumWidth: implicitWidth
                 Layout.maximumWidth: implicitWidth
             }
+        }
+
+        Label {
+            visible: row.renaming && row.renameError !== ""
+            width: parent.width
+            text: row.renameError
+            color: theme.accent
+            font.pixelSize: 11
+            wrapMode: Text.WordWrap
         }
 
         // The words wrap onto a second line when the column is narrow.
@@ -210,9 +248,14 @@ Rectangle {
                 onChosen: {
                     backend.trayIndex = row.index
                     if (row.renaming) {
-                        if (backend.renameTrayFile(row.index, renameInput.text))
+                        if (backend.renameTrayFile(row.index, renameInput.text)) {
                             row.renaming = false
+                            row.renameError = ""
+                        } else {
+                            row.renameError = qsTr("Could not rename file.")
+                        }
                     } else {
+                        row.renameError = ""
                         renameInput.text = row.stemOf(row.modelData)
                         row.renaming = true
                         renameInput.forceActiveFocus()

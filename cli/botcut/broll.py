@@ -326,7 +326,7 @@ def accept_runs(
     index_of = {int(line["id"]): i for i, line in enumerate(kept)}
     accepted = []
     taken: list[tuple[int, int]] = []
-    last_beat = -1
+    used_beats: set[int] = set()
     if not isinstance(claims, list):
         return []
     for item in claims:
@@ -339,7 +339,7 @@ def accept_runs(
         if beat_id is None or first is None or last is None:
             continue
         beat = beats.get(beat_id)
-        if beat is None or beat_id <= last_beat:
+        if beat is None or beat_id in used_beats:
             continue
         if first not in index_of or last not in index_of:
             continue
@@ -381,7 +381,7 @@ def accept_runs(
                 row["still"] = os.path.abspath(still)
         accepted.append(row)
         taken.append((i, j))
-        last_beat = beat_id
+        used_beats.add(beat_id)
     accepted.sort(key=lambda row: index_of[int(row["line"])])
     return accepted
 
@@ -459,11 +459,34 @@ def cover_user_content(
     return parts
 
 
+# Frames with Laplacian variance below this are likely motion-blurred.
+BLUR_THRESHOLD = 25.0
+
+
+def sharpness_score(image_path: str) -> float | None:
+    """Laplacian-variance sharpness score for an image, or None if OpenCV is unavailable."""
+    os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
+    try:
+        import cv2
+    except ImportError:
+        return None
+    if not os.path.isfile(image_path):
+        return None
+    gray = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
+    if gray is None or gray.size == 0:
+        return None
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+
 def beat_stills(clips: list[dict], beats: list[dict], still_dir: str) -> dict[int, str]:
-    """One still per beat, grabbed once and kept in still_dir. A missed frame still sends the beat."""
+    """One still per beat, grabbed once and kept in still_dir. A missed frame still sends the beat.
+
+    When OpenCV is available and the initial frame looks motion-blurred, samples up to two
+    alternate timestamps inside the beat and keeps the sharpest frame.
+    """
     from concurrent.futures import ThreadPoolExecutor
 
-    from botcut.media import cached_still
+    from botcut.media import cached_still, grab_still
 
     os.makedirs(still_dir, exist_ok=True)
     if not beats:
@@ -471,11 +494,34 @@ def beat_stills(clips: list[dict], beats: list[dict], still_dir: str) -> dict[in
 
     def grab(beat: dict) -> tuple[int, str | None]:
         clip = clips[int(beat["clip"])]
+        path = str(clip.get("path") or "")
         dest = os.path.join(still_dir, f"broll-{int(beat['clip'])}-{int(beat['id'])}.jpg")
-        at = beat_still_at(float(beat["start"]), float(beat["end"]))
-        if cached_still(str(clip.get("path") or ""), at, dest):
-            return int(beat["id"]), dest
-        return int(beat["id"]), None
+        existed = os.path.isfile(dest) and os.path.getsize(dest) > 0
+        start, end = float(beat["start"]), float(beat["end"])
+        at = beat_still_at(start, end)
+        if not cached_still(path, at, dest):
+            return int(beat["id"]), None
+        if not existed and (end - start) >= 1.5:
+            score = sharpness_score(dest)
+            if score is not None and score < BLUR_THRESHOLD:
+                span = end - start
+                best_score = score
+                for frac in (0.25, 0.75):
+                    alt_at = start + span * frac
+                    if abs(alt_at - at) < 0.2:
+                        continue
+                    alt = dest + ".alt.jpg"
+                    if grab_still(path, alt_at, alt):
+                        alt_score = sharpness_score(alt)
+                        if alt_score is not None and alt_score > best_score:
+                            os.replace(alt, dest)
+                            best_score = alt_score
+                        else:
+                            try:
+                                os.remove(alt)
+                            except OSError:
+                                pass
+        return int(beat["id"]), dest
 
     pool = ThreadPoolExecutor(max_workers=min(4, len(beats)))
     try:
@@ -632,7 +678,9 @@ def kept_covers(covers, lines: list[dict]) -> list[dict]:
     return found
 
 
-def cover_windows(covers, lines, segments, durations) -> list[dict]:
+def cover_windows(
+    covers, lines, segments, durations, *, jcut: float = 0.0, lcut: float = 0.0
+) -> list[dict]:
     """Where each run shows, segment by segment, with the B-roll time it starts from.
 
     A run crosses the joins between its lines' segments, and `src` goes on
@@ -689,8 +737,17 @@ def cover_windows(covers, lines, segments, durations) -> list[dict]:
             # footage is one piece from the first line to the last.
             if k > 0:
                 win_start = seg_start
+            elif not legacy and jcut > 0 and win_start > seg_start + 0.05 and src > 0.001:
+                lead = min(float(jcut), win_start - seg_start, src)
+                if lead > 0.001:
+                    win_start -= lead
+                    src -= lead
             if k < len(groups) - 1:
                 win_end = seg_end
+            elif not legacy and lcut > 0 and win_end < seg_end - 0.05:
+                tail = min(float(lcut), seg_end - win_end)
+                if tail > 0.001:
+                    win_end += tail
             span = win_end - win_start
             if legacy:
                 span = min(span, COVER_MAX)

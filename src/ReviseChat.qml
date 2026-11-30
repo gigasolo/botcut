@@ -55,20 +55,47 @@ Item {
     }
     function snapshotKept() {
         var kept = {}
+        var hooks = {}
+        var wordCuts = {}
         var rows = backend.selects
-        for (var i = 0; i < rows.length; i++)
-            kept[String(rows[i].id)] = rows[i].keep !== false
-        return { kept: kept, intent: backend.intent, pace: backend.pace, dip: backend.sceneTransition }
+        for (var i = 0; i < rows.length; i++) {
+            var key = String(rows[i].id)
+            kept[key] = rows[i].keep !== false
+            hooks[key] = rows[i].hook === true
+            wordCuts[key] = rows[i].cuts ? JSON.stringify(rows[i].cuts) : ""
+        }
+        return {
+            kept: kept,
+            hooks: hooks,
+            wordCuts: wordCuts,
+            intent: backend.intent,
+            pace: backend.pace,
+            dip: backend.sceneTransition,
+            covers: JSON.stringify(backend.covers || []),
+            angles: JSON.stringify(backend.angles || [])
+        }
     }
     function changedSince(snap) {
         if (!snap)
             return true
         if (backend.intent !== snap.intent || backend.pace !== snap.pace || backend.sceneTransition !== snap.dip)
             return true
+        if (JSON.stringify(backend.covers || []) !== snap.covers)
+            return true
+        if (JSON.stringify(backend.angles || []) !== snap.angles)
+            return true
         var rows = backend.selects
         for (var i = 0; i < rows.length; i++) {
-            var was = snap.kept[String(rows[i].id)]
+            var key = String(rows[i].id)
+            var was = snap.kept[key]
             if (was !== undefined && was !== (rows[i].keep !== false))
+                return true
+            var wasHook = snap.hooks[key]
+            if (wasHook !== undefined && wasHook !== (rows[i].hook === true))
+                return true
+            var wasCuts = snap.wordCuts[key]
+            var nowCuts = rows[i].cuts ? JSON.stringify(rows[i].cuts) : ""
+            if (wasCuts !== undefined && wasCuts !== nowCuts)
                 return true
         }
         return false
@@ -188,6 +215,49 @@ Item {
                         font.pixelSize: 12
                         wrapMode: Text.WordWrap
                     }
+                    // Helpful starter prompts when the chat and review list are both empty.
+                    Flow {
+                        visible: (!backend.chat || backend.chat.length === 0)
+                                 && (!backend.review || backend.review.length === 0)
+                                 && !backend.busy && root.chatState === ""
+                        width: parent.width
+                        spacing: 6
+                        Repeater {
+                            model: [
+                                qsTr("Tighten the opening"),
+                                qsTr("Drop any repeated points"),
+                                qsTr("Less B-roll")
+                            ]
+                            Rectangle {
+                                id: chip
+                                required property string modelData
+                                implicitWidth: chipLabel.implicitWidth + 16
+                                implicitHeight: 26
+                                radius: Math.max(0, theme.radius - 2)
+                                color: chipArea.containsMouse ? theme.hover : theme.raised
+                                border.width: 1
+                                border.color: theme.line
+                                Label {
+                                    id: chipLabel
+                                    anchors.centerIn: parent
+                                    text: chip.modelData
+                                    color: theme.foreground
+                                    opacity: chipArea.containsMouse ? 1 : 0.78
+                                    font.pixelSize: 12
+                                }
+                                MouseArea {
+                                    id: chipArea
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        field.text = chip.modelData
+                                        root.send()
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // The few spots in this cut worth a look. A click goes to the line.
                     Column {
                         objectName: "reviewSpots"
@@ -303,14 +373,26 @@ Item {
                             onClicked: root.leave()
                         }
                     }
-                    Label {
+                    Rectangle {
                         visible: turn.last && !backend.proposalPending && backend.canRevert && !backend.busy
-                        text: qsTr("Undo")
-                        color: theme.foreground
-                        font.pixelSize: 13
+                        implicitWidth: undoLabel.implicitWidth + 16
+                        implicitHeight: 26
+                        radius: Math.max(0, theme.radius - 2)
+                        color: undoArea.containsMouse ? theme.hover : theme.raised
+                        border.width: 1
+                        border.color: theme.line
+                        Label {
+                            id: undoLabel
+                            anchors.centerIn: parent
+                            text: qsTr("Undo")
+                            color: theme.foreground
+                            opacity: undoArea.containsMouse ? 1 : 0.85
+                            font.pixelSize: 12
+                        }
                         MouseArea {
+                            id: undoArea
                             anchors.fill: parent
-                            anchors.margins: -4
+                            hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: root.undo()
                         }
@@ -321,27 +403,47 @@ Item {
 
         Rectangle {
             Layout.fillWidth: true
-            Layout.preferredHeight: 36
+            Layout.preferredHeight: Math.min(84, Math.max(36, field.implicitHeight))
             Layout.minimumHeight: 36
+            Layout.maximumHeight: 84
             radius: theme.radius
             color: theme.raised
             border.width: field.activeFocus ? 1 : 0
             border.color: theme.accent
+            clip: true
 
-            TextInput {
+            TextArea {
                 id: field
                 objectName: "reviseField"
                 anchors.fill: parent
                 leftPadding: 12
                 rightPadding: sendWord.visible ? sendWord.width + 24 : 12
-                verticalAlignment: Text.AlignVCenter
-                clip: true
+                topPadding: 9
+                bottomPadding: 9
+                verticalAlignment: TextEdit.AlignVCenter
+                wrapMode: TextArea.Wrap
+                background: null
                 color: theme.foreground
                 opacity: enabled ? 1 : 0.38
                 font.pixelSize: 13
                 selectByMouse: true
                 enabled: !backend.busy
-                onAccepted: root.send()
+                Keys.onReturnPressed: (event) => {
+                    if (event.modifiers & Qt.ShiftModifier) {
+                        event.accepted = false
+                        return
+                    }
+                    event.accepted = true
+                    root.send()
+                }
+                Keys.onEnterPressed: (event) => {
+                    if (event.modifiers & Qt.ShiftModifier) {
+                        event.accepted = false
+                        return
+                    }
+                    event.accepted = true
+                    root.send()
+                }
             }
             Label {
                 anchors.fill: field
@@ -377,10 +479,14 @@ Item {
     }
 
     onLocalTextChanged: Qt.callLater(function() { thread.positionViewAtEnd() })
+    onChatStateChanged: Qt.callLater(function() { thread.positionViewAtEnd() })
 
     Connections {
         target: backend
-        function onBusyChanged() { root.busyChanged() }
+        function onBusyChanged() {
+            root.busyChanged()
+            Qt.callLater(function() { thread.positionViewAtEnd() })
+        }
         function onChatChanged() {
             if (backend.chat.length === 0)
                 root.localText = ""

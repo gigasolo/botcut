@@ -97,6 +97,8 @@ Item {
                             { keys: "Enter", action: qsTr("Play") },
                             { keys: "X", action: qsTr("Drop or keep") },
                             { keys: "Delete", action: qsTr("Remove") },
+                            { keys: "Ctrl+Z", action: qsTr("Undo shot or line edit") },
+                            { keys: qsTr("Click word"), action: qsTr("Toggle filler or restart cut") },
                             { keys: "Ctrl+Enter", action: qsTr("Press the filled button") }
                         ]
                         delegate: KeyLine {}
@@ -117,6 +119,7 @@ Item {
                             { keys: "Shift+Left / Right", action: qsTr("5 seconds") },
                             { keys: "Alt+Left / Right", action: qsTr("0.2 seconds") },
                             { keys: "[ / ]", action: qsTr("Previous or next edge") },
+                            { keys: "S", action: qsTr("Split clip at playhead") },
                             { keys: "X", action: qsTr("Remove or restore") },
                             { keys: "Ctrl / Alt Space", action: qsTr("Set the edges") },
                             { keys: "Ctrl+Z", action: qsTr("Undo") },

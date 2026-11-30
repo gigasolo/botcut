@@ -2,6 +2,9 @@
 
 #include "ffmpeg.h"
 
+#include <QDir>
+#include <QFileInfo>
+
 #include <algorithm>
 #include <deque>
 #include <future>
@@ -21,7 +24,14 @@ void TrayThumbWorker::run() {
         image = ffmpeg::thumbnail(m_path, 0.0, 72, m_cancel.get());
     if (m_cancel->load(std::memory_order_relaxed) || image.isNull())
         return;
-    emit grabbed(m_path, image);
+    bool ok = false;
+    if (!m_destJpeg.isEmpty()) {
+        QDir().mkpath(QFileInfo(m_destJpeg).absolutePath());
+        ok = image.save(m_destJpeg, "JPEG", 80);
+    }
+    if (m_cancel->load(std::memory_order_relaxed))
+        return;
+    emit grabbed(m_path, m_destJpeg, ok);
 }
 
 void ThumbWorker::requestStop() {

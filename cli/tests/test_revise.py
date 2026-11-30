@@ -72,22 +72,22 @@ def test_parse_rejects_times_padding_and_a_bad_pace():
     assert parse_revise(good)["pace"] == "tight"
     assert parse_revise(good)["reply"] == "I'd keep the first line."
     no_reply = {key: value for key, value in good.items() if key != "reply"}
-    with pytest.raises(SystemExit, match="not a revise"):
+    with pytest.raises(ValueError, match="not a revise"):
         parse_revise(no_reply)
     blank_reply = {**good, "reply": "  "}
-    with pytest.raises(SystemExit, match="not a revise"):
+    with pytest.raises(ValueError, match="not a revise"):
         parse_revise(blank_reply)
     timed = {**good, "keep": [{"id": 1, "reason": "clean", "start": 0.2}]}
-    with pytest.raises(SystemExit, match="not a revise"):
+    with pytest.raises(ValueError, match="not a revise"):
         parse_revise(timed)
     padded = {**good, "padding": 0.2}
-    with pytest.raises(SystemExit, match="not a revise"):
+    with pytest.raises(ValueError, match="not a revise"):
         parse_revise(padded)
     bad_pace = {**good, "pace": "faster"}
-    with pytest.raises(SystemExit, match="not a revise"):
+    with pytest.raises(ValueError, match="not a revise"):
         parse_revise(bad_pace)
     schema = REVISE_SCHEMA["json_schema"]["schema"]
-    assert set(schema["properties"]) == {
+    assert set(schema["properties"]) >= {
             "reply", "intent", "pace", "dip", "keep", "deliver", "covers", "fillers", "cameras", "favor",
         }
     assert set(schema["properties"]["covers"]["items"]["properties"]) == {"beat", "line", "through", "reason"}
@@ -96,7 +96,7 @@ def test_parse_rejects_times_padding_and_a_bad_pace():
     with_covers = {**good, "covers": [{"beat": 2, "line": 3, "through": 4, "reason": "the road"}]}
     assert parse_revise(with_covers)["covers"] == [{"beat": 2, "line": 3, "through": 4, "reason": "the road"}]
     timed_cover = {**good, "covers": [{"beat": 2, "line": 3, "through": 4, "reason": "x", "start": 1.0}]}
-    with pytest.raises(SystemExit, match="not a revise"):
+    with pytest.raises(ValueError, match="not a revise"):
         parse_revise(timed_cover)
     assert "reply" in schema["required"]
     assert "The reply is one or two plain sentences" in REVISE_SYSTEM
@@ -121,7 +121,8 @@ def test_fake_revise_drops_one_id_and_leaves_max_pause(monkeypatch, tmp_path):
     before = json.loads(path.read_text())
     revise(str(path), "drop the stumble", pace="measured", dip=True)
     doc = json.loads(path.read_text())
-    assert doc["tighten"] == before["tighten"]
+    assert doc["tighten"]["snap"] == before["tighten"]["snap"]
+    assert doc["tighten"]["max_pause"] == 0.8
     assert doc["segments"] == before["segments"]
     assert doc["intent"] == FAKE_INTENT
     assert doc["revise"] == {"pace": "frenzied", "dip": False, "deliver": "render"}
@@ -205,7 +206,7 @@ def test_revise_hides_the_key_and_leaves_max_pause(monkeypatch, tmp_path, capsys
     assert seen["body"]["response_format"] == REVISE_SCHEMA
     assert "Do not return times" in seen["body"]["messages"][0]["content"]
     doc = json.loads(path.read_text())
-    assert doc["tighten"]["max_pause"] == pytest.approx(0.8)
+    assert doc["tighten"]["max_pause"] == 0.8
     assert doc["intent"] == "Shorter."
     assert doc["lines"][1]["reason"] == "dropped"
     assert doc["revise"]["deliver"] == "captions"

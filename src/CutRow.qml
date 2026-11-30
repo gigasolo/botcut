@@ -9,7 +9,8 @@ Item {
     id: root
     property var host
 
-    implicitHeight: 36
+    readonly property bool compact: root.width > 0 && root.width < 500
+    implicitHeight: flowLayout.implicitHeight
 
     function pacePhrase(pace) {
         if (pace === "measured")
@@ -48,17 +49,18 @@ Item {
             closePace()
     }
 
-    RowLayout {
-        anchors.fill: parent
+    Flow {
+        id: flowLayout
+        width: parent.width
         spacing: 8
 
         // What this movie is. One sentence, edited in place.
         Rectangle {
             visible: root.movieShown
-            Layout.fillWidth: true
-            Layout.minimumWidth: 160
-            Layout.preferredHeight: 36
-            Layout.alignment: Qt.AlignVCenter
+            width: root.compact
+                   ? flowLayout.width
+                   : Math.max(160, flowLayout.width - paceBox.width - fadeRow.width - 16)
+            height: 36
             radius: theme.radius
             color: theme.raised
             border.width: planIntent.activeFocus ? 1 : 0
@@ -116,17 +118,13 @@ Item {
             }
         }
 
-        Item { visible: !root.movieShown; Layout.fillWidth: true; Layout.preferredHeight: 1 }
-
         // The pace: a closed field, and its four sentences in a list above it.
         Item {
             id: paceBox
             objectName: "paceField"
             property bool open: false
-            Layout.preferredWidth: paceWidth.width + 40
-            Layout.minimumWidth: Layout.preferredWidth
-            Layout.preferredHeight: 36
-            Layout.alignment: Qt.AlignVCenter
+            width: Math.min(paceWidth.width + 40, Math.max(120, flowLayout.width - fadeRow.width - 8))
+            height: 36
             onOpenChanged: {
                 if (!open) {
                     // Focus leaves the field with the list, so Space plays again.
@@ -287,24 +285,28 @@ Item {
             }
         }
 
-        // The fade. The same setting as "Fade to black between shots" in Settings.
-        Label {
-            Layout.alignment: Qt.AlignVCenter
-            Layout.leftMargin: 4
-            text: qsTr("Fade")
-            color: theme.foreground
-            font.pixelSize: 13
-        }
-        Switch {
-            id: planFadeSwitch
-            objectName: "planFadeSwitch"
-            focusPolicy: Qt.NoFocus
-            Layout.alignment: Qt.AlignVCenter
-            Layout.leftMargin: -4
-            enabled: !backend.busy
-            opacity: backend.busy ? 0.38 : 1
-            checked: backend.sceneTransition === "dip"
-            onClicked: backend.sceneTransition = checked ? "dip" : "off"
+        // The fade. The same setting as "Fade to black at shot cuts" in Settings.
+        Row {
+            id: fadeRow
+            height: 36
+            spacing: 4
+            Label {
+                anchors.verticalCenter: parent.verticalCenter
+                leftPadding: 4
+                text: qsTr("Fade")
+                color: theme.foreground
+                font.pixelSize: 13
+            }
+            Switch {
+                id: planFadeSwitch
+                objectName: "planFadeSwitch"
+                focusPolicy: Qt.NoFocus
+                anchors.verticalCenter: parent.verticalCenter
+                enabled: !backend.busy
+                opacity: backend.busy ? 0.38 : 1
+                checked: backend.sceneTransition === "dip"
+                onClicked: backend.sceneTransition = checked ? "dip" : "off"
+            }
         }
     }
 

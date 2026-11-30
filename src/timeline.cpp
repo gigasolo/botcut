@@ -47,6 +47,10 @@ void Timeline::markExported(const edit::Clips &clips) {
     emit changed();
 }
 
+namespace {
+constexpr int kMaxUndoDepth = 100;
+}
+
 void Timeline::apply(edit::Clips next) {
     // Mid-drag, clips keep their indices; the gesture's end normalizes.
     if (!m_gesture)
@@ -55,6 +59,8 @@ void Timeline::apply(edit::Clips next) {
         return;
     if (!m_gesture || !m_gestureRecorded) {
         m_undo.append(m_clips);
+        while (m_undo.size() > kMaxUndoDepth)
+            m_undo.removeFirst();
         m_redo.clear();
         m_gestureRecorded = m_gesture;
     }
@@ -277,9 +283,11 @@ QVariantList PlanFilm::clipList() const {
         return m_cachedClipList;
     QVariantList result;
     // relayout() keeps m_view in the same order as m_current, including mid-drag.
-    QHash<int, int> at;
-    for (int i = 0; i < m_current.size(); ++i)
-        at.insert(m_current.at(i).origin, i);
+    QHash<int, int> firstAt;
+    for (int i = 0; i < m_current.size(); ++i) {
+        if (!firstAt.contains(m_current.at(i).origin))
+            firstAt.insert(m_current.at(i).origin, i);
+    }
     // A removed segment is only a hole in the strip. Its source span rides on
     // the clip after that hole, because the gap rectangle cannot see m_captured.
     QList<QVariantList> before;
@@ -289,8 +297,8 @@ QVariantList PlanFilm::clipList() const {
     QVariantList pending;
     QVariantList after;
     for (int origin = 0; origin < m_captured.size(); ++origin) {
-        const auto found = at.constFind(origin);
-        if (found == at.cend()) {
+        const auto found = firstAt.constFind(origin);
+        if (found == firstAt.cend()) {
             const Segment &seg = m_captured.at(origin);
             pending.append(QVariantMap{{QStringLiteral("clip"), seg.clip},
                                        {QStringLiteral("start"), seg.start},
@@ -372,6 +380,8 @@ void PlanFilm::clear() {
 void PlanFilm::takeUndo() {
     if (!m_gesture || !m_gestureRecorded) {
         m_undo.append(m_current);
+        while (m_undo.size() > kMaxUndoDepth)
+            m_undo.removeFirst();
         m_redo.clear();
         m_gestureRecorded = m_gesture;
     }
@@ -380,25 +390,26 @@ void PlanFilm::takeUndo() {
 void PlanFilm::relayout() {
     m_view.clear();
     m_view.reserve(m_current.size());
-    QHash<int, int> at;
+    QHash<int, QList<int>> byOrigin;
     for (int i = 0; i < m_current.size(); ++i)
-        at.insert(m_current.at(i).origin, i);
+        byOrigin[m_current.at(i).origin].append(i);
     QList<View> placed;
     placed.reserve(m_current.size());
     for (int i = 0; i < m_current.size(); ++i)
         placed.append(View{});
     double cursor = 0;
     for (int origin = 0; origin < m_captured.size(); ++origin) {
-        const auto found = at.constFind(origin);
-        if (found == at.cend()) {
+        const auto found = byOrigin.constFind(origin);
+        if (found == byOrigin.cend()) {
             cursor += std::max(0.0, m_captured.at(origin).end - m_captured.at(origin).start);
             continue;
         }
-        const int index = found.value();
-        const double len = std::max(0.0, m_current.at(index).end - m_current.at(index).start);
-        placed[index].start = cursor;
-        placed[index].end = cursor + len;
-        cursor += len;
+        for (const int index : found.value()) {
+            const double len = std::max(0.0, m_current.at(index).end - m_current.at(index).start);
+            placed[index].start = cursor;
+            placed[index].end = cursor + len;
+            cursor += len;
+        }
     }
     // Segments are kept in captured order, so the placed list matches m_current.
     m_view = placed;
@@ -575,6 +586,29 @@ void PlanFilm::moveEdgeBy(int index, bool startEdge, double delta) {
         updated.end = end;
     }
     applyEdge(index, updated);
+}
+
+void PlanFilm::split(double t) {
+    if (!m_active || m_gesture)
+        return;
+    const int index = clipAt(t);
+    if (index < 0 || index >= m_current.size() || index >= m_view.size())
+        return;
+    const double offset = t - m_view.at(index).start;
+    const Segment &seg = m_current.at(index);
+    const double splitSource = seg.start + offset;
+    if (splitSource - seg.start < edit::minimumClip || seg.end - splitSource < edit::minimumClip)
+        return;
+    takeUndo();
+    Segment left = seg;
+    left.end = splitSource;
+    Segment right = seg;
+    right.start = splitSource;
+    m_current[index] = left;
+    m_current.insert(index + 1, right);
+    relayout();
+    emit changed();
+    emit committed();
 }
 
 void PlanFilm::trimTo(double t, bool startEdge) {

@@ -133,6 +133,7 @@ Item {
                 Layout.minimumWidth: 36
             }
             Label {
+                id: lineWords
                 objectName: "lineWords"
                 Layout.fillWidth: true
                 Layout.alignment: Qt.AlignTop
@@ -153,6 +154,10 @@ Item {
                 onLinkActivated: link => {
                     if (!backend.busy && row.modelData)
                         backend.toggleWordCut(row.modelData.id, Number(link))
+                }
+                HoverHandler {
+                    cursorShape: lineWords.hoveredLink !== "" && !backend.busy
+                                 ? Qt.PointingHandCursor : Qt.ArrowCursor
                 }
             }
             // The one control on every row. It reads the state it would leave.

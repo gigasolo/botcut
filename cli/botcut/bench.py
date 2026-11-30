@@ -158,7 +158,8 @@ def score(name: str, replay: bool = False) -> dict:
     try:
         # The same passes a cut makes: read the shoot, choose the lines, read the cut back.
         intent = str(doc.get("intent") or "")
-        plan, chosen = read_shoot(utts, intent)
+        max_pause = float((doc.get("tighten") or {}).get("max_pause", 0.85))
+        plan, chosen = read_shoot(utts, intent, max_pause=max_pause)
         got = decision_lines(utts, chosen)
         changes = proof(got, _pieces(doc, case, got), intent=intent, outline=plan)
         if changed(changes):

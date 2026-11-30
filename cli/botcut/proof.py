@@ -164,16 +164,18 @@ def proof_message(
         "A dropped line is marked and is not in the movie."
     )
     prev = None
+    from botcut.media import delivery_note
+
     for line in _spoken(lines):
         uid = int(line["id"])
         text = str(line.get("text") or "")
         if line.get("keep"):
             if prev is not None and not continuous(prev, line, segments):
                 body.append("— cut —")
-            body.append(f"[{uid}] {line_length(line):.1f}s {text}{_offer(line)}")
+            body.append(f"[{uid}] {line_length(line):.1f}s {text}{delivery_note(line)}{_offer(line)}")
             prev = line
         else:
-            body.append(f"[{uid}] dropped: {text}")
+            body.append(f"[{uid}] dropped: {text}{delivery_note(line)}")
     if flags:
         body.append("")
         body.append("A plain check noticed these. Each may be fine; judge it:")
@@ -205,11 +207,22 @@ def read_proof(payload: object, lines: list[dict], target: float = 0.0) -> dict:
 
     drop = changes("drop", True)
     restore = changes("restore", False)
+    kept_count = sum(1 for line in spoken.values() if line.get("keep"))
     kept_seconds = sum(line_length(line) for line in spoken.values() if line.get("keep"))
     gone = sum(line_length(spoken[item["id"]]) for item in drop)
-    kept_after = sum(1 for line in spoken.values() if line.get("keep")) - len(drop) + len(restore)
-    if kept_after <= 0 or (not target and kept_seconds > 0 and gone > DROP_SHARE_MAX * kept_seconds):
+    kept_after = kept_count - len(drop) + len(restore)
+    if kept_after <= 0:
         drop = []
+    elif not target and kept_seconds > 0 and gone > DROP_SHARE_MAX * kept_seconds:
+        budget = DROP_SHARE_MAX * kept_seconds
+        kept_drops: list[dict] = []
+        used = 0.0
+        for item in drop:
+            dur = line_length(spoken[item["id"]])
+            if used + dur <= budget + 1e-6 and (kept_count - len(kept_drops) - 1 + len(restore)) > 0:
+                kept_drops.append(item)
+                used += dur
+        drop = kept_drops
     dropped = {item["id"] for item in drop}
     cuts = []
     named = set()

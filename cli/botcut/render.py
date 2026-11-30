@@ -279,8 +279,41 @@ def _take(source, begin: int, count: int):
     return out
 
 
+def _loop_with_crossfade(track, total: int, crossfade_samples: int):
+    """Loop `track` up to `total` samples with equal-power crossfades at loop seams."""
+    import numpy as np
+
+    n = len(track)
+    if n >= total:
+        return track[:total].copy()
+    cf = min(int(crossfade_samples), n // 4)
+    if cf <= 1:
+        reps = (total // n) + 1
+        return np.tile(track, (reps, 1))[:total].copy()
+    step = n - cf
+    out = np.zeros((total, 2), dtype=np.float32)
+    t = (np.arange(cf, dtype=np.float32) + 0.5) / cf
+    fade_in = np.sin(t * (np.pi / 2))[:, None]
+    fade_out = np.cos(t * (np.pi / 2))[:, None]
+    pos = 0
+    first = True
+    while pos < total:
+        chunk = track.copy()
+        if not first:
+            chunk[:cf] *= fade_in
+        end = min(total, pos + n)
+        take = end - pos
+        if not first:
+            overlap = min(cf, take)
+            out[pos : pos + overlap] *= fade_out[:overlap]
+        out[pos:end] += chunk[:take]
+        pos += step
+        first = False
+    return out
+
+
 def _load_music_samples(path: str, total: int):
-    """Decode `path` to 48 kHz stereo float32 of length `total`, looping cleanly if shorter."""
+    """Decode `path` to 48 kHz stereo float32 of length `total`, looping with crossfaded seams."""
     import numpy as np
 
     if not path or not os.path.isfile(path) or total <= 0:
@@ -298,28 +331,32 @@ def _load_music_samples(path: str, total: int):
     track = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32).reshape(-1, 2) / 32768.0
     if len(track) == 0:
         return None
-    if len(track) >= total:
-        return track[:total].copy()
-    reps = (total // len(track)) + 1
-    return np.tile(track, (reps, 1))[:total].copy()
+    return _loop_with_crossfade(track, total, int(1.5 * RATE))
 
 
 def _duck_music(voice, music):
-    """Auto-duck `music` under `voice`: -24 dB during speech, -16 dB during pauses, smooth envelope."""
+    """Auto-duck `music` under `voice`: fast attack (~50ms) and slow release (~400ms) envelope."""
     import numpy as np
 
     total = len(voice)
     if total == 0:
         return music
-    # Compute 50ms RMS speech activity envelope and upsample smoothly.
+    # Compute 50ms RMS speech activity and follow with asymmetric attack/release envelope.
     hop = RATE // 20
     frames = max(1, total // hop)
     mono = np.mean(np.abs(voice[: frames * hop]), axis=1).reshape(frames, hop)
     rms = np.sqrt(np.mean(mono * mono, axis=1) + 1e-12)
     speaking = (rms > 0.015).astype(np.float32)
-    # Smooth with a 15-frame (~0.75s) moving average for natural swell/duck transitions.
-    kernel = np.ones(min(15, frames), dtype=np.float32) / min(15, frames)
-    smooth = np.convolve(speaking, kernel, mode="same")
+    hop_s = hop / float(RATE)
+    attack_alpha = float(1.0 - np.exp(-hop_s / 0.05))
+    release_alpha = float(1.0 - np.exp(-hop_s / 0.40))
+    smooth = np.empty(frames, dtype=np.float32)
+    env = float(speaking[0])
+    for i in range(frames):
+        target = float(speaking[i])
+        alpha = attack_alpha if target > env else release_alpha
+        env += alpha * (target - env)
+        smooth[i] = env
     gain_blocks = MUSIC_OPEN - (MUSIC_OPEN - MUSIC_DUCK) * np.clip(smooth, 0.0, 1.0)
     gain = np.interp(
         np.arange(total, dtype=np.float32),
@@ -380,6 +417,12 @@ def mix(
             _shape(chunk, 2 * lead if lead else int(run["a_in"] * RATE), rising=True, equal_power=bool(lead))
             _shape(chunk, 2 * tail if tail else int(run["a_out"] * RATE), rising=False, equal_power=bool(tail))
         out[run["begin"] - lead : run["end"] + tail] += chunk
+    # Duck music against the voice-only mix BEFORE adding B-roll audio so loud B-roll does not duck music.
+    ducked_music = None
+    if music and total > 0:
+        bed = _load_music_samples(music, total)
+        if bed is not None:
+            ducked_music = _duck_music(out, bed)
     if broll_sound == "mix":
         fade = int(BED_FADE * RATE)
         for piece in placed:
@@ -390,18 +433,23 @@ def mix(
                 continue
             begin = _samples(piece["at"], fps)
             end = min(total, _samples(piece["at"] + piece["frames"], fps))
-            chunk = _take(source, int(round(float(piece["start"]) * RATE)), end - begin) * BED
+            # Clamp B-roll bed gain using its measured loudness so loud B-roll never overpowers speech.
+            broll_gain = BED
+            broll_lufs = clips[piece["clip"]].get("loudness")
+            if isinstance(broll_lufs, (int, float)) and broll_lufs == broll_lufs and broll_lufs > -60.0:
+                target_bed = 10 ** ((-28.0 - float(broll_lufs)) / 20.0)
+                broll_gain = max(0.04, min(BED, target_bed))
+            chunk = _take(source, int(round(float(piece["start"]) * RATE)), end - begin) * broll_gain
             # A run that goes on across a join is one stretch of footage, and so is its sound.
             if not piece.get("continued"):
                 _shape(chunk, fade, rising=True, equal_power=False)
             if not piece.get("continues"):
                 _shape(chunk, fade, rising=False, equal_power=False)
             out[begin:end] += chunk
-    if music and total > 0:
-        bed = _load_music_samples(music, total)
-        if bed is not None:
-            out += _duck_music(out, bed)
-    return np.clip(out, -1.0, 1.0)
+    if ducked_music is not None:
+        out += ducked_music
+    # Preserve float headroom for loudnorm; only soft-limit extreme peaks above 4.0.
+    return np.clip(out, -4.0, 4.0)
 
 
 def _crosses(left: dict | None, right: dict | None, dip: bool, cross: int) -> bool:
@@ -447,11 +495,16 @@ def _shape(chunk, count: int, *, rising: bool, equal_power: bool) -> None:
 def write_wav(path: str, samples) -> None:
     import numpy as np
 
+    scaled = samples
+    if len(samples) > 0:
+        peak = float(np.max(np.abs(samples)))
+        if peak > 1.0:
+            scaled = samples / peak
     with wave.open(path, "wb") as handle:
         handle.setnchannels(2)
         handle.setsampwidth(2)
         handle.setframerate(RATE)
-        handle.writeframes((samples * 32767.0).astype(np.int16).tobytes())
+        handle.writeframes((np.clip(scaled, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes())
 
 
 def measure(wav: str) -> dict | None:
@@ -844,135 +897,143 @@ def render(
             )
         finally:
             sounds.close()
-        measured = measure(wav) if clean_sound else None
+        # Overlap loudnorm measurement with video piece encoding; measured is only needed at final concat.
+        measure_pool = ThreadPoolExecutor(max_workers=1) if clean_sound else None
+        measure_future = measure_pool.submit(measure, wav) if measure_pool else None
 
-        overlay_png = None
-        if live_title and str(live_title).strip():
-            from botcut.thumb import make_live_overlay_png
+        try:
+            overlay_png = None
+            if live_title and str(live_title).strip():
+                from botcut.thumb import make_live_overlay_png
 
-            first_clip = clips[placed[0]["clip"]]
-            first_face = first_clip.get("face")
-            if not first_face and first_clip.get("faces"):
-                # Convert nearest [at, cx, cy] into a face box for layout side detection.
-                _t, fcx, fcy = first_clip["faces"][0]
-                first_face = {"x": max(0.0, fcx - 0.1), "y": max(0.0, fcy - 0.12), "w": 0.2, "h": 0.24}
-            ov_hash = hashlib.sha1(
-                json.dumps([str(live_title).strip(), width, height, first_face]).encode("utf-8")
-            ).hexdigest()[:12]
-            overlay_png = os.path.join(work, f"live-title-{ov_hash}.png")
-            make_live_overlay_png(
-                width,
-                height,
-                str(live_title).strip(),
-                face=first_face,
-                dest=overlay_png,
-            )
+                first_clip = clips[placed[0]["clip"]]
+                first_face = first_clip.get("face")
+                if not first_face and first_clip.get("faces"):
+                    # Convert nearest [at, cx, cy] into a face box for layout side detection.
+                    _t, fcx, fcy = first_clip["faces"][0]
+                    first_face = {"x": max(0.0, fcx - 0.1), "y": max(0.0, fcy - 0.12), "w": 0.2, "h": 0.24}
+                ov_hash = hashlib.sha1(
+                    json.dumps([str(live_title).strip(), width, height, first_face]).encode("utf-8")
+                ).hexdigest()[:12]
+                overlay_png = os.path.join(work, f"live-title-{ov_hash}.png")
+                make_live_overlay_png(
+                    width,
+                    height,
+                    str(live_title).strip(),
+                    face=first_face,
+                    dest=overlay_png,
+                )
 
-        jobs = []
-        for piece in placed:
-            clip = clips[piece["clip"]]
-            piece_t0 = piece["at"] / fps
-            piece_ov = (
-                (overlay_png, piece_t0)
-                if overlay_png and piece_t0 < LIVE_TITLE_END and not is_card(str(clip.get("path") or ""))
-                else None
-            )
-            args = piece_args(
-                piece,
-                clip,
-                "",
-                width=width,
-                height=height,
-                fps=fps,
-                encoder=encoder,
-                device=device,
-                polish=polish,
-                clips=clips,
-                pip=pip,
-                studio_frame=studio_frame,
-                live_overlay=piece_ov,
-            )
-            extra = (
-                [clips[piece["voice_clip"]]]
-                if (height > width or pip) and "voice" in piece and not piece.get("angle")
-                else None
-            )
-            path = os.path.join(store, piece_key(piece, clip, args, extra_clips=extra) + ".mp4")
-            jobs.append({"piece": piece, "args": [*args[:-1], path], "path": path})
-        total_frames = sum(job["piece"]["frames"] for job in jobs)
-        done_frames = 0
-        lock = threading.Lock()
-        last = [0]
+            jobs = []
+            for piece in placed:
+                clip = clips[piece["clip"]]
+                piece_t0 = piece["at"] / fps
+                piece_ov = (
+                    (overlay_png, piece_t0)
+                    if overlay_png and piece_t0 < LIVE_TITLE_END and not is_card(str(clip.get("path") or ""))
+                    else None
+                )
+                args = piece_args(
+                    piece,
+                    clip,
+                    "",
+                    width=width,
+                    height=height,
+                    fps=fps,
+                    encoder=encoder,
+                    device=device,
+                    polish=polish,
+                    clips=clips,
+                    pip=pip,
+                    studio_frame=studio_frame,
+                    live_overlay=piece_ov,
+                )
+                extra = (
+                    [clips[piece["voice_clip"]]]
+                    if (height > width or pip) and "voice" in piece and not piece.get("angle")
+                    else None
+                )
+                path = os.path.join(store, piece_key(piece, clip, args, extra_clips=extra) + ".mp4")
+                jobs.append({"piece": piece, "args": [*args[:-1], path], "path": path})
+            total_frames = sum(job["piece"]["frames"] for job in jobs)
+            done_frames = 0
+            lock = threading.Lock()
+            last = [0]
 
-        def advance(frames: int) -> None:
-            nonlocal done_frames
-            with lock:
-                done_frames += frames
-                # The last few percent are the join.
-                percent = min(97, int(done_frames * 97 / max(1, total_frames)))
-                if percent != last[0]:
-                    last[0] = percent
-                    print(f"{label} {percent}%", flush=True)
+            def advance(frames: int) -> None:
+                nonlocal done_frames
+                with lock:
+                    done_frames += frames
+                    # The last few percent are the join.
+                    percent = min(97, int(done_frames * 97 / max(1, total_frames)))
+                    if percent != last[0]:
+                        last[0] = percent
+                        print(f"{label} {percent}%", flush=True)
 
-        todo = []
-        seen: set[str] = set()
-        now = time.time()
-        for job in jobs:
-            if job["path"] in seen:
-                advance(job["piece"]["frames"])
-                continue
-            seen.add(job["path"])
-            if os.path.isfile(job["path"]) and os.path.getsize(job["path"]) > 0:
-                # Used again, so it is not one to clear out.
-                os.utime(job["path"], (now, now))
-                advance(job["piece"]["frames"])
-            else:
-                todo.append(job)
+            todo = []
+            seen: set[str] = set()
+            now = time.time()
+            for job in jobs:
+                if job["path"] in seen:
+                    advance(job["piece"]["frames"])
+                    continue
+                seen.add(job["path"])
+                if os.path.isfile(job["path"]) and os.path.getsize(job["path"]) > 0:
+                    # Used again, so it is not one to clear out.
+                    os.utime(job["path"], (now, now))
+                    advance(job["piece"]["frames"])
+                else:
+                    todo.append(job)
 
-        active_procs: set[subprocess.Popen] = set()
-        procs_lock = threading.Lock()
+            active_procs: set[subprocess.Popen] = set()
+            procs_lock = threading.Lock()
 
-        def encode(job: dict) -> None:
-            part = job["path"] + ".part.mp4"
-            proc = subprocess.Popen(
-                ["ffmpeg", "-loglevel", "error", "-nostats", *job["args"][:-1], part],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            with procs_lock:
-                active_procs.add(proc)
-            try:
-                _out, stderr = proc.communicate()
-            finally:
+            def encode(job: dict) -> None:
+                part = job["path"] + ".part.mp4"
+                proc = subprocess.Popen(
+                    ["ffmpeg", "-loglevel", "error", "-nostats", *job["args"][:-1], part],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
                 with procs_lock:
-                    active_procs.discard(proc)
-            if proc.returncode != 0 or not os.path.isfile(part) or os.path.getsize(part) == 0:
+                    active_procs.add(proc)
                 try:
-                    os.remove(part)
-                except OSError:
-                    pass
-                raise SystemExit(f"{fail_prefix}: {ffmpeg_error_detail(stderr or '')}")
-            os.replace(part, job["path"])
+                    _out, stderr = proc.communicate()
+                finally:
+                    with procs_lock:
+                        active_procs.discard(proc)
+                if proc.returncode != 0 or not os.path.isfile(part) or os.path.getsize(part) == 0:
+                    try:
+                        os.remove(part)
+                    except OSError:
+                        pass
+                    raise SystemExit(f"{fail_prefix}: {ffmpeg_error_detail(stderr or '')}")
+                os.replace(part, job["path"])
 
-        if todo:
-            pool = ThreadPoolExecutor(max_workers=min(PIECE_WORKERS, len(todo)))
-            waiting = {pool.submit(encode, job): job for job in todo}
-            try:
-                for future in as_completed(waiting):
-                    future.result()
-                    advance(waiting[future]["piece"]["frames"])
-            except BaseException:
-                with procs_lock:
-                    for active in list(active_procs):
-                        try:
-                            active.terminate()
-                        except OSError:
-                            pass
-                pool.shutdown(wait=False, cancel_futures=True)
-                raise
-            else:
-                pool.shutdown(wait=True)
+            if todo:
+                pool = ThreadPoolExecutor(max_workers=min(PIECE_WORKERS, len(todo)))
+                waiting = {pool.submit(encode, job): job for job in todo}
+                try:
+                    for future in as_completed(waiting):
+                        future.result()
+                        advance(waiting[future]["piece"]["frames"])
+                except BaseException:
+                    with procs_lock:
+                        for active in list(active_procs):
+                            try:
+                                active.terminate()
+                            except OSError:
+                                pass
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    raise
+                else:
+                    pool.shutdown(wait=True)
+
+            measured = measure_future.result() if measure_future else None
+        finally:
+            if measure_pool is not None:
+                measure_pool.shutdown(wait=False, cancel_futures=True)
 
         Path(listing).write_text(
             "".join("file '" + job["path"].replace("'", "'\\''") + "'\n" for job in jobs)

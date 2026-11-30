@@ -132,7 +132,7 @@ def test_the_chat_can_take_every_filler_out_or_leave_them_all_in(tmp_path):
     # "same", and a proposal saved before this existed, change nothing.
     _land(str(cuts_path), doc, doc["lines"], parse_revise(base))
     assert [cut["cut"] for cut in json.loads(cuts_path.read_text())["lines"][0]["cuts"]] == [True, True]
-    with pytest.raises(SystemExit, match="not a revise"):
+    with pytest.raises(ValueError, match="not a revise"):
         parse_revise({**base, "fillers": "some"})
 
 

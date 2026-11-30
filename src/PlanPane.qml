@@ -142,9 +142,17 @@ Item {
         return host.lineClock(start)
     }
 
+    readonly property int currentTrayIndex: backend.trayIndex
+    onCurrentTrayIndexChanged: {
+        if (currentTrayIndex >= 0 && currentTrayIndex < shotList.count)
+            shotList.positionViewAtIndex(currentTrayIndex, ListView.Contain)
+    }
+
     readonly property int playheadIndex: {
         if (!host || host.viewStep !== "movie" || !backend.planCut || !film)
             return -1
+        if (typeof backend.playheadLineIndex === "function")
+            return backend.playheadLineIndex(film.playheadSec)
         var at = film.playheadSec
         var hit = backend.plan.sourceAt(at)
         if (!hit || !hit.ok)
@@ -187,6 +195,10 @@ Item {
                 return i
         }
         return -1
+    }
+    onPlayheadIndexChanged: {
+        if (playheadIndex >= 0 && playheadIndex < lineList.count)
+            lineList.positionViewAtIndex(playheadIndex, ListView.Contain)
     }
 
     component RecentLine: Rectangle {
@@ -366,7 +378,14 @@ Item {
                     clip: true
                     selectByMouse: true
                     enabled: !backend.busy
-                    text: (backend && backend.movieTitle !== undefined) ? backend.movieTitle : ""
+                    Component.onCompleted: {
+                        text = (backend && backend.movieTitle !== undefined) ? backend.movieTitle : ""
+                        cursorPosition = 0
+                    }
+                    onActiveFocusChanged: {
+                        if (!activeFocus)
+                            cursorPosition = 0
+                    }
                     onTextEdited: if (backend && backend.movieTitle !== undefined) backend.movieTitle = text
                     onAccepted: {
                         if (backend && backend.movieTitle !== undefined)
@@ -471,7 +490,7 @@ Item {
                     leftPadding: 10
                     rightPadding: 10
                     text: qsTr("Save list…")
-                    enabled: backend.tray.length > 0
+                    enabled: !backend.busy && backend.tray.length > 0
                     onClicked: backend.saveCutListDialog()
                 }
             }
@@ -577,6 +596,18 @@ Item {
         function onCurrentLineChanged() {
             if (host.currentLine >= 0)
                 lineList.positionViewAtIndex(host.currentLine, ListView.Contain)
+        }
+    }
+
+    Connections {
+        target: backend
+        ignoreUnknownSignals: true
+        function onMovieTitleChanged() {
+            if (backend && backend.movieTitle !== undefined && movieTitleField.text !== backend.movieTitle) {
+                movieTitleField.text = backend.movieTitle
+                if (!movieTitleField.activeFocus)
+                    movieTitleField.cursorPosition = 0
+            }
         }
     }
 }

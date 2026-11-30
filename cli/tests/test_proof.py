@@ -129,8 +129,8 @@ def test_a_cut_number_that_was_never_offered_changes_nothing():
 
 def test_a_proof_may_not_gut_the_movie_unless_a_length_was_asked_for():
     most = [{"id": uid, "reason": "tighter"} for uid in (0, 1, 3)]
-    # Three of four kept lines, with no length asked for: that is a second cut, not a proof.
-    assert read_proof(_answer(drop=most), LINES)["drop"] == []
+    # Three of four kept lines, with no length asked for: greedily keep only drops within the 30% budget.
+    assert read_proof(_answer(drop=most), LINES)["drop"] == most[:1]
     # One of four is a fix.
     assert read_proof(_answer(drop=most[:1]), LINES)["drop"] == most[:1]
     # With a length to hit, taking a lot out is the job.
@@ -343,7 +343,7 @@ def test_a_shoot_that_fits_in_one_request_is_read_and_cut_in_it(live, monkeypatc
     cli.run([str(shot)], str(tmp_path / "out"), intent="A thirty second word about our chairs", decide=True)
     # One request reads the shoot and chooses. Then the proof, which is the one given time to think.
     assert [name for name, _ in asked] == ["cut", "proof"]
-    assert asked[0][1]["reasoning_effort"] == "low"
+    assert asked[0][1]["reasoning_effort"] == "medium"
     assert asked[1][1]["reasoning_effort"] == "high"
     assert "Read all of it first" in asked[0][1]["messages"][0]["content"]
     doc = json.loads((tmp_path / "out" / "cuts.json").read_text())

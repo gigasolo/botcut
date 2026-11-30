@@ -20,6 +20,7 @@
 #include <QSaveFile>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QThreadPool>
 #include <QUuid>
 
 #include <algorithm>
@@ -206,17 +207,28 @@ QDateTime createdTime(const QFileInfo &info) {
 }
 
 void sortOldestFirst(QStringList *paths) {
-    std::stable_sort(paths->begin(), paths->end(), [](const QString &a, const QString &b) {
-        const QFileInfo ia(a);
-        const QFileInfo ib(b);
-        const QDateTime ta = createdTime(ia);
-        const QDateTime tb = createdTime(ib);
-        if (ta.isValid() != tb.isValid())
-            return ta.isValid();
-        if (ta.isValid() && ta != tb)
-            return ta < tb;
-        return ia.fileName().compare(ib.fileName(), Qt::CaseInsensitive) < 0;
+    struct Entry {
+        QString path;
+        QDateTime created;
+        QString fileName;
+    };
+    QVector<Entry> entries;
+    entries.reserve(paths->size());
+    for (const QString &p : *paths) {
+        const QFileInfo info(p);
+        entries.append({p, createdTime(info), info.fileName()});
+    }
+    std::stable_sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
+        if (a.created.isValid() != b.created.isValid())
+            return a.created.isValid();
+        if (a.created.isValid() && a.created != b.created)
+            return a.created < b.created;
+        return a.fileName.compare(b.fileName, Qt::CaseInsensitive) < 0;
     });
+    paths->clear();
+    paths->reserve(entries.size());
+    for (const Entry &e : entries)
+        paths->append(e.path);
 }
 }
 
@@ -261,6 +273,16 @@ Backend::Backend(ThumbProvider *provider, FilePicker *filePicker, KeyStore *keys
     m_resolution = resolutionValue(QSettings().value(QStringLiteral("resolution")).toString());
     m_aspect = aspectValue(QSettings().value(QStringLiteral("aspect")).toString());
     m_pip = QSettings().value(QStringLiteral("pip"), false).toBool();
+    const QString storedPreset = QSettings().value(QStringLiteral("preset"), QStringLiteral("custom")).toString();
+    if (storedPreset == QLatin1String("internal") || storedPreset == QLatin1String("marketing")
+        || storedPreset == QLatin1String("monologue"))
+        m_preset = storedPreset;
+    const QString storedStt = QSettings().value(QStringLiteral("sttMode"), QStringLiteral("xai")).toString();
+    m_sttMode = storedStt == QLatin1String("local") ? QStringLiteral("local") : QStringLiteral("xai");
+    m_musicPath = QSettings().value(QStringLiteral("musicPath")).toString();
+    const QString storedCap = QSettings().value(QStringLiteral("captionStyle"), QStringLiteral("srt")).toString();
+    if (storedCap == QLatin1String("social") || storedCap == QLatin1String("burn"))
+        m_captionStyle = storedCap;
 
     pruneProjects();
     ffmpeg::warmupVaapi();
@@ -287,8 +309,8 @@ Backend::~Backend() {
         if (proc != nullptr && proc->state() != QProcess::NotRunning && proc->processId() > 0)
             ::kill(-pid_t(proc->processId()), SIGKILL);
     }
-    stopTrayThumbs();
-    stopThumbs();
+    stopTrayThumbs(true);
+    stopThumbs(true);
     if (m_ownsKeys)
         delete m_keys;
 }
@@ -456,6 +478,8 @@ bool Backend::describeJob(const QString &status, QString *job, qreal *progress, 
     if (status == QStringLiteral("Reading files") || status == QStringLiteral("Reading pictures")
             || status == QStringLiteral("Reading beats") || status == QStringLiteral("Cutting…"))
         return fill(QStringLiteral("reading"), 0, tr("Reading shots"));
+    if (status == QStringLiteral("Listening for a second camera"))
+        return fill(QStringLiteral("reading"), 0.08, tr("Syncing cameras"));
     if (status == QStringLiteral("Choosing takes"))
         return fill(QStringLiteral("choosing"), 0, tr("Choosing lines"));
     if (status == QStringLiteral("Checking the cut"))
@@ -466,6 +490,10 @@ bool Backend::describeJob(const QString &status, QString *job, qreal *progress, 
         return fill(QStringLiteral("changing"), 0, tr("Changing the list"));
     if (status == QStringLiteral("Making the card…"))
         return fill(QStringLiteral("card"), 0, tr("Making the title card"));
+    if (status == QStringLiteral("Making thumbnail…"))
+        return fill(QStringLiteral("thumb"), 0, tr("Making thumbnail"));
+    if (status == QStringLiteral("Building Ship Pack…"))
+        return fill(QStringLiteral("ship"), 0, tr("Building Ship Pack"));
     if (status == QStringLiteral("Writing captions"))
         return fill(QStringLiteral("captions"), 0, tr("Writing captions"));
     if (status == QStringLiteral("Cutting a short"))
@@ -999,13 +1027,15 @@ bool Backend::renameMovie(const QString &newTitle) {
         setStatus(QStringLiteral("Could not rename the movie"));
         return false;
     }
-    // Rename matching sidecar files (.srt, .ass, _thumb.jpg) alongside the movie.
-    for (const QString &suffix : {QStringLiteral(".srt"), QStringLiteral(".ass"), QStringLiteral("_thumb.jpg")}) {
+    // Rename matching sidecar files (.srt, .ass, _thumb.jpg, _short.mp4) alongside the movie.
+    for (const QString &suffix : {QStringLiteral(".srt"), QStringLiteral(".ass"),
+                                  QStringLiteral("_thumb.jpg"), QStringLiteral("_short.mp4")}) {
         const QString oldSide = oldInfo.dir().filePath(oldBase + suffix);
         const QString newSide = oldInfo.dir().filePath(stem + suffix);
         if (QFileInfo::exists(oldSide) && !QFileInfo::exists(newSide))
             QFile::rename(oldSide, newSide);
     }
+    const QString oldPath = m_path;
     const QString cuts = cutsBesideMovie();
     if (!cuts.isEmpty())
         writeProjectMovie(QFileInfo(cuts).absolutePath(), newPath);
@@ -1013,7 +1043,7 @@ bool Backend::renameMovie(const QString &newTitle) {
         m_planMovie = newPath;
     m_path = newPath;
     m_source = QUrl::fromLocalFile(newPath);
-    rememberFinishedCut(newPath);
+    rememberSavedCut(oldPath, newPath);
     emit infoChanged();
     emit notice(QStringLiteral("Renamed to %1.mp4").arg(stem));
     return true;
@@ -1083,6 +1113,36 @@ void Backend::setPip(bool value) {
     touchMovie();
 }
 
+void Backend::setSttMode(const QString &mode) {
+    const QString next = mode == QLatin1String("local") ? QStringLiteral("local") : QStringLiteral("xai");
+    if (m_busy || next == m_sttMode)
+        return;
+    m_sttMode = next;
+    QSettings().setValue(QStringLiteral("sttMode"), next);
+    emit sttModeChanged();
+}
+
+void Backend::setMusicPath(const QString &path) {
+    const QString cleaned = path.trimmed();
+    if (m_busy || cleaned == m_musicPath)
+        return;
+    m_musicPath = cleaned;
+    QSettings().setValue(QStringLiteral("musicPath"), cleaned);
+    emit musicPathChanged();
+    touchMovie();
+}
+
+void Backend::setCaptionStyle(const QString &style) {
+    QString next = QStringLiteral("srt");
+    if (style == QLatin1String("social") || style == QLatin1String("burn"))
+        next = style;
+    if (m_busy || next == m_captionStyle)
+        return;
+    m_captionStyle = next;
+    QSettings().setValue(QStringLiteral("captionStyle"), next);
+    emit captionStyleChanged();
+}
+
 void Backend::applyPreset(const QString &preset) {
     if (m_busy)
         return;
@@ -1096,20 +1156,22 @@ void Backend::applyPreset(const QString &preset) {
         setAspect(QStringLiteral("landscape"));
         setResolution(QStringLiteral("1080p"));
         setPace(QStringLiteral("tight"));
-        setZoom(QStringLiteral("auto"));
+        setZoom(QStringLiteral("medium"));
         setPip(true);
     } else if (preset == QLatin1String("monologue")) {
         setAspect(QStringLiteral("portrait"));
         setResolution(QStringLiteral("1080p"));
         setPace(QStringLiteral("tight"));
-        setZoom(QStringLiteral("auto"));
+        setZoom(QStringLiteral("medium"));
         setPip(false);
     } else {
         m_preset = QStringLiteral("custom");
+        QSettings().setValue(QStringLiteral("preset"), m_preset);
         emit presetChanged();
         return;
     }
     m_preset = preset;
+    QSettings().setValue(QStringLiteral("preset"), m_preset);
     emit presetChanged();
 }
 
@@ -1448,12 +1510,94 @@ void Backend::toggleAngle(int index) {
     emit trayChanged();
 }
 
+void Backend::recordShotUndo() {
+    m_shotUndo.append(ShotSnapshot{m_tray, m_trayIndex, m_brollFiles, m_angleFiles});
+    while (m_shotUndo.size() > 50)
+        m_shotUndo.removeFirst();
+    emit undoShotsChanged();
+}
+
+void Backend::recordLineUndo() {
+    m_lineUndo.append(LineSnapshot{m_selects, m_covers, m_angles});
+    while (m_lineUndo.size() > 50)
+        m_lineUndo.removeFirst();
+    emit undoLinesChanged();
+}
+
+void Backend::undoShots() {
+    if (m_busy || m_shotUndo.isEmpty())
+        return;
+    const ShotSnapshot snap = m_shotUndo.takeLast();
+    m_tray = snap.tray;
+    m_trayIndex = snap.trayIndex;
+    m_brollFiles = snap.brollFiles;
+    m_angleFiles = snap.angleFiles;
+    invalidateTrayMeta();
+    emit trayChanged();
+    emit undoShotsChanged();
+    scheduleTrayThumbs();
+}
+
+void Backend::undoLines() {
+    if (m_busy || m_lineUndo.isEmpty())
+        return;
+    const LineSnapshot snap = m_lineUndo.takeLast();
+    const QVariantList prevSelects = m_selects;
+    const QVariantList prevCovers = m_covers;
+    const QVariantList prevAngles = m_angles;
+    m_selects = snap.selects;
+    m_covers = snap.covers;
+    m_angles = snap.angles;
+    if (!storeCovers(true)) {
+        m_selects = prevSelects;
+        m_covers = prevCovers;
+        m_angles = prevAngles;
+        setStatus(QStringLiteral("Could not save the line list"));
+        return;
+    }
+    emit selectsChanged();
+    emit coversChanged();
+    emit undoLinesChanged();
+    touchMovie();
+}
+
+int Backend::playheadLineIndex(double displaySec) const {
+    if (!m_plan.active() || m_selects.isEmpty())
+        return -1;
+    const QVariantMap hit = m_plan.sourceAt(displaySec);
+    if (!hit.value(QStringLiteral("ok")).toBool())
+        return -1;
+    const int clip = hit.value(QStringLiteral("clip")).toInt();
+    const double t = hit.value(QStringLiteral("time")).toDouble();
+    constexpr double kTol = 0.08;
+    int closest = -1;
+    double bestDist = 1e9;
+    for (int i = 0; i < m_selects.size(); ++i) {
+        const QVariantMap row = m_selects.at(i).toMap();
+        if (!row.value(QStringLiteral("keep")).toBool())
+            continue;
+        if (row.value(QStringLiteral("clip")).toInt() != clip)
+            continue;
+        const double start = row.value(QStringLiteral("start")).toDouble();
+        const double end = row.value(QStringLiteral("end")).toDouble();
+        if (t >= start - kTol && t <= end + kTol)
+            return i;
+        const double d = t < start ? (start - t) : (t - end);
+        if (d < bestDist) {
+            bestDist = d;
+            closest = i;
+        }
+    }
+    return bestDist <= 1.0 ? closest : -1;
+}
+
 void Backend::moveTray(int delta) {
     if (m_busy)
         return;
     const int next = m_trayIndex + delta;
     if (m_trayIndex < 0 || next < 0 || next >= m_tray.size())
         return;
+    recordShotUndo();
     m_tray.swapItemsAt(m_trayIndex, next);
     m_trayIndex = next;
     if (!m_tray.isEmpty())
@@ -1461,11 +1605,46 @@ void Backend::moveTray(int delta) {
     emit trayChanged();
 }
 
+void Backend::moveTrayTo(int from, int to) {
+    if (m_busy || from == to || from < 0 || from >= m_tray.size() || to < 0 || to >= m_tray.size())
+        return;
+    recordShotUndo();
+    m_tray.move(from, to);
+    m_trayIndex = to;
+    if (!m_tray.isEmpty())
+        m_angleFiles.remove(m_tray.first());
+    emit trayChanged();
+}
+
+bool Backend::relinkTrayFile(int index, const QString &newPath) {
+    if (m_busy || index < 0 || index >= m_tray.size())
+        return false;
+    const QFileInfo info(newPath);
+    if (!info.exists() || !info.isFile())
+        return false;
+    const QString abs = info.absoluteFilePath();
+    const QString oldPath = m_tray.at(index);
+    if (abs == oldPath)
+        return true;
+    recordShotUndo();
+    m_tray[index] = abs;
+    if (m_brollFiles.remove(oldPath))
+        m_brollFiles.insert(abs);
+    if (m_angleFiles.remove(oldPath))
+        m_angleFiles.insert(abs);
+    invalidateTrayMeta(oldPath);
+    invalidateTrayMeta(abs);
+    emit trayChanged();
+    scheduleTrayThumbs();
+    return true;
+}
+
 void Backend::removeTray() {
     if (m_busy)
         return;
     if (m_trayIndex < 0 || m_trayIndex >= m_tray.size())
         return;
+    recordShotUndo();
     const QString removed = m_tray.at(m_trayIndex);
     m_brollFiles.remove(removed);
     m_angleFiles.remove(removed);
@@ -1893,7 +2072,9 @@ void Backend::adoptProjectTray() {
             break;
         }
     }
+    invalidateTrayMeta();
     emit trayChanged();
+    scheduleTrayThumbs();
 }
 
 void Backend::startCut() {
@@ -1903,7 +2084,7 @@ void Backend::startCut() {
         setStatus(QStringLiteral("A file in the list is missing"));
         return;
     }
-    if (m_cutMode == QLatin1String("speech") && !apiKeySet()) {
+    if (m_cutMode == QLatin1String("speech") && m_sttMode != QLatin1String("local") && !apiKeySet()) {
         setStatus(QStringLiteral("Set an xAI key for spoken cuts."));
         return;
     }
@@ -1912,7 +2093,8 @@ void Backend::startCut() {
     // One press makes the movie. The lines are there to change it afterwards.
     const CutLaunch launch = cutRunLaunch(m_tray, m_cutMode, out, tool.cli, tool.uv, tool.project, intentForCut(), false,
                                           m_sceneTransition, maxPause(), brollFiles(), m_brollMix, m_zoom,
-                                          angleFiles(), m_resolution, m_aspect, m_pip, m_liveTitle);
+                                          angleFiles(), m_resolution, m_aspect, m_pip, m_liveTitle,
+                                          m_sttMode, m_musicPath, m_preset);
     if (!launch.error.isEmpty()) {
         setStatus(launch.error);
         return;
@@ -1940,6 +2122,7 @@ void Backend::restoreSelect(int id) {
         if (row.value(QStringLiteral("id")).toInt() != id || row.value(QStringLiteral("keep")).toBool())
             continue;
         const QVariantMap previousRow = row;
+        recordLineUndo();
         row.insert(QStringLiteral("keep"), true);
         row.insert(QStringLiteral("reason"), QStringLiteral("restored"));
         m_selects[i] = row;
@@ -1947,6 +2130,9 @@ void Backend::restoreSelect(int id) {
         // The file follows the list, as it does for a drop.
         if (!storeCovers(true)) {
             m_selects[i] = previousRow;
+            if (!m_lineUndo.isEmpty())
+                m_lineUndo.removeLast();
+            emit undoLinesChanged();
             emit selectsChanged();
             setStatus(QStringLiteral("Could not save the line list"));
             return;
@@ -1964,6 +2150,7 @@ void Backend::dropSelect(int id) {
         QVariantMap row = m_selects.at(i).toMap();
         if (row.value(QStringLiteral("id")).toInt() != id || !row.value(QStringLiteral("keep")).toBool())
             continue;
+        recordLineUndo();
         const QVariantMap previousRow = row;
         const QVariantList previousCovers = m_covers;
         row.insert(QStringLiteral("keep"), false);
@@ -2829,7 +3016,31 @@ void Backend::startBesideCut(CutStage stage, const QString &running,
 }
 
 void Backend::writeCaptions() {
-    startBesideCut(CutStage::Captions, QStringLiteral("Writing captions"), cutCaptionsLaunch);
+    const QString style = m_captionStyle == QLatin1String("srt") ? QStringLiteral("srt") : QStringLiteral("social");
+    const bool burn = m_captionStyle == QLatin1String("burn");
+    writeCaptionsStyled(style, burn, QString());
+}
+
+void Backend::writeCaptionsStyled(const QString &style, bool burn, const QString &lowerThird) {
+    if (m_busy)
+        return;
+    if (m_plan.active() && m_plan.unexported()) {
+        setStatus(QStringLiteral("Export the trim first"));
+        return;
+    }
+    const QString cuts = cutsBesideMovie();
+    if (cuts.isEmpty())
+        return;
+    const CliTool tool = cliTool();
+    const CutLaunch launch = cutCaptionsLaunch(cuts, tool.cli, tool.uv, tool.project, style, burn, lowerThird);
+    if (!launch.error.isEmpty()) {
+        setStatus(launch.error);
+        return;
+    }
+    setBusy(true);
+    setStatus(QStringLiteral("Writing captions"));
+    m_cutStage = CutStage::Captions;
+    startCutProcess(launch);
 }
 
 void Backend::makeShort() {
@@ -3074,7 +3285,7 @@ void Backend::renderSelects() {
     const CliTool tool = cliTool();
     const CutLaunch launch = cutRenderLaunch(m_cutOut, tool.cli, tool.uv, tool.project, m_sceneTransition,
                                              m_brollMix, m_zoom, m_resolution, m_aspect, QString(), m_pip,
-                                             m_liveTitle);
+                                             m_liveTitle, m_musicPath);
     if (!launch.error.isEmpty()) {
         setStatus(launch.error);
         return;
@@ -3101,7 +3312,7 @@ void Backend::exportPlan() {
     const CliTool tool = cliTool();
     const CutLaunch launch = cutRenderLaunch(outDir, tool.cli, tool.uv, tool.project, m_sceneTransition,
                                              m_brollMix, m_zoom, m_resolution, m_aspect, QString(), m_pip,
-                                             m_liveTitle);
+                                             m_liveTitle, m_musicPath);
     if (!launch.error.isEmpty()) {
         setStatus(launch.error);
         return;
@@ -3141,7 +3352,8 @@ void Backend::rerenderExport(const QString &resolution, const QString &aspect) {
     const QString outDir = QFileInfo(cuts).absolutePath();
     const CliTool tool = cliTool();
     const CutLaunch launch = cutRenderLaunch(outDir, tool.cli, tool.uv, tool.project, m_sceneTransition,
-                                             m_brollMix, m_zoom, res, asp, dest, m_pip, m_liveTitle);
+                                             m_brollMix, m_zoom, res, asp, dest, m_pip, m_liveTitle,
+                                             m_musicPath);
     if (!launch.error.isEmpty()) {
         setStatus(launch.error);
         return;
@@ -3472,14 +3684,42 @@ void Backend::cutProcessFinished(int code, QProcess::ExitStatus status) {
                                        : QFileInfo(cuts).absolutePath());
         const QString side = made.filePath(captions ? QStringLiteral("rough_cut.srt")
                                                     : QStringLiteral("short.mp4"));
+        const QString assSide = made.filePath(QStringLiteral("rough_cut.ass"));
+        const QString burnedSide = made.filePath(QStringLiteral("rough_cut.captioned.mp4"));
         if (QFileInfo::exists(side) && QFileInfo(side).isFile()) {
             const QString copyError = besideMovieCopyError(side, m_path, captions);
             if (!copyError.isEmpty()) {
                 setStatus(copyError);
                 return;
             }
+            if (captions) {
+                const QFileInfo movieInfo(m_path);
+                if (QFileInfo::exists(assSide) && QFileInfo(assSide).isFile()) {
+                    const QString assDest = movieInfo.dir().filePath(movieInfo.completeBaseName() + QStringLiteral(".ass"));
+                    QFile::remove(assDest);
+                    QFile::copy(assSide, assDest);
+                }
+                if (QFileInfo::exists(burnedSide) && QFileInfo(burnedSide).isFile()) {
+                    const QString burnedDest = movieInfo.dir().filePath(movieInfo.completeBaseName() + QStringLiteral("_captioned.mp4"));
+                    QFile::remove(burnedDest);
+                    QFile::copy(burnedSide, burnedDest);
+                }
+            }
             setStatus(captions ? QStringLiteral("Wrote the captions")
                                : QStringLiteral("Wrote the short"));
+            return;
+        }
+        if (captions && QFileInfo::exists(assSide) && QFileInfo(assSide).isFile()) {
+            const QFileInfo movieInfo(m_path);
+            const QString assDest = movieInfo.dir().filePath(movieInfo.completeBaseName() + QStringLiteral(".ass"));
+            QFile::remove(assDest);
+            QFile::copy(assSide, assDest);
+            if (QFileInfo::exists(burnedSide) && QFileInfo(burnedSide).isFile()) {
+                const QString burnedDest = movieInfo.dir().filePath(movieInfo.completeBaseName() + QStringLiteral("_captioned.mp4"));
+                QFile::remove(burnedDest);
+                QFile::copy(burnedSide, burnedDest);
+            }
+            setStatus(QStringLiteral("Wrote the captions"));
             return;
         }
         const QString tail = lastLine();
@@ -3710,7 +3950,7 @@ void Backend::publishMovie(const QString &roughCut, const QString &cutsPath, boo
         if (error == QProcess::FailedToStart)
             finish(false);
     });
-    proc->start(cp, {QStringLiteral("-f"), roughCut, part});
+    proc->start(cp, {QStringLiteral("--reflink=auto"), QStringLiteral("-f"), roughCut, part});
 }
 
 void Backend::openPublished(const QString &movie, const QString &cutsPath, bool fresh) {
@@ -3729,7 +3969,8 @@ void Backend::openPublished(const QString &movie, const QString &cutsPath, bool 
     if (fresh)
         sayCovers(cutsPath);
     setBusy(false);
-    setStatus(QString());
+    if (!m_thumbWorker)
+        setStatus(QString());
     if (!captionErr.isEmpty())
         emit notice(captionErr);
     emit exportDone(abs);
@@ -3746,19 +3987,23 @@ void Backend::pruneProjects() const {
         if (!cuts.isEmpty())
             listed.insert(QFileInfo(cuts).absolutePath());
     }
-    const QDir root(projectsRoot());
-    const QDateTime dayAgo = QDateTime::currentDateTime().addDays(-1);
-    for (const QFileInfo &entry : root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks)) {
-        const QString dir = entry.absoluteFilePath();
-        if (dir == QFileInfo(m_cutOut).absoluteFilePath() || listed.contains(dir))
-            continue;
-        if (entry.lastModified() > dayAgo)
-            continue;
-        const QString movie = projectMovie(dir);
-        if (!movie.isEmpty() && QFileInfo::exists(movie))
-            continue;
-        QDir(dir).removeRecursively();
-    }
+    const QString rootPath = projectsRoot();
+    const QString activeDir = m_cutOut.isEmpty() ? QString() : QFileInfo(m_cutOut).absoluteFilePath();
+    QThreadPool::globalInstance()->start([rootPath, activeDir, listed] {
+        const QDir root(rootPath);
+        const QDateTime dayAgo = QDateTime::currentDateTime().addDays(-1);
+        for (const QFileInfo &entry : root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks)) {
+            const QString dir = entry.absoluteFilePath();
+            if (dir == activeDir || listed.contains(dir))
+                continue;
+            if (entry.lastModified() > dayAgo)
+                continue;
+            const QString movie = projectMovie(dir);
+            if (!movie.isEmpty() && QFileInfo::exists(movie))
+                continue;
+            QDir(dir).removeRecursively();
+        }
+    });
 }
 
 void Backend::exportDialog() {
@@ -3828,20 +4073,29 @@ bool Backend::trayThumbPending(const QString &path) const {
     return it == m_trayThumbs.cend() || !trayThumbFresh(*it, info);
 }
 
-void Backend::stopTrayThumbs() {
+void Backend::stopTrayThumbs(bool waitForExit) {
     if (!m_trayThumbWorker)
         return;
     TrayThumbWorker *worker = m_trayThumbWorker;
     m_trayThumbWorker = nullptr;
     worker->disconnect(this);
     worker->requestStop();
-    worker->wait();
-    delete worker;
+    if (waitForExit) {
+        worker->wait();
+        delete worker;
+    } else {
+        worker->setParent(nullptr);
+        connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+        if (worker->isFinished())
+            worker->deleteLater();
+    }
 }
 
 void Backend::scheduleTrayThumbs() {
     if (m_busy || m_trayThumbWorker)
         return;
+    if (m_trayThumbs.size() > 256)
+        m_trayThumbs.clear();
     bool adopted = false;
     for (const QString &path : m_tray) {
         const QFileInfo info(path);
@@ -3863,19 +4117,14 @@ void Backend::scheduleTrayThumbs() {
         }
         const qint64 size = info.size();
         const qint64 mtime = shotMtimeMs(info);
-        auto *worker = new TrayThumbWorker(abs, this);
+        auto *worker = new TrayThumbWorker(abs, jpeg, this);
         m_trayThumbWorker = worker;
         const QPointer<TrayThumbWorker> guard(worker);
         connect(worker, &TrayThumbWorker::grabbed, this,
-                [this, guard, jpeg, size, mtime](const QString &shot, const QImage &image) {
-            if (!guard || guard != m_trayThumbWorker || image.isNull())
+                [this, guard, size, mtime](const QString &shot, const QString &savedJpeg, bool saved) {
+            if (!guard || guard != m_trayThumbWorker)
                 return;
-            QDir().mkpath(QFileInfo(jpeg).absolutePath());
-            if (!image.save(jpeg, "JPEG", 80)) {
-                m_trayThumbs.insert(shot, TrayThumbEntry{size, mtime, {}});
-                return;
-            }
-            m_trayThumbs.insert(shot, TrayThumbEntry{size, mtime, jpeg});
+            m_trayThumbs.insert(shot, TrayThumbEntry{size, mtime, saved ? savedJpeg : QString()});
             ++m_trayThumbRevision;
             emit trayThumbsChanged();
         });
@@ -3960,7 +4209,7 @@ void Backend::revealNextThumb() {
         setStatus(QString());
 }
 
-void Backend::stopThumbs() {
+void Backend::stopThumbs(bool waitForExit) {
     m_thumbRevealTimer.stop();
     if (!m_thumbWorker)
         return;
@@ -3969,8 +4218,15 @@ void Backend::stopThumbs() {
     m_thumbWorker = nullptr;
     worker->disconnect(this);
     worker->requestStop();
-    worker->wait();
-    delete worker;
+    if (waitForExit) {
+        worker->wait();
+        delete worker;
+    } else {
+        worker->setParent(nullptr);
+        connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+        if (worker->isFinished())
+            worker->deleteLater();
+    }
 }
 
 void Backend::requestThumbs(double start, double end) {
@@ -4113,7 +4369,7 @@ void Backend::copyCut(const QUrl &dst) {
         setStatus(QString());
         emit exportFailed(err.isEmpty() ? QStringLiteral("Could not save the movie.") : err);
     });
-    proc->start(cp, {QStringLiteral("-f"), m_path, part});
+    proc->start(cp, {QStringLiteral("--reflink=auto"), QStringLiteral("-f"), m_path, part});
 }
 
 void Backend::finishSavedCut(const QString &outPath) {

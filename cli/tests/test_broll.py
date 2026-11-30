@@ -65,7 +65,7 @@ def test_accept_runs_lays_runs_in_line_order_and_keeps_them_apart(tmp_path):
         {"beat": 0, "line": 5, "through": 6, "reason": "so does the last"},
         {"beat": 0, "line": 3, "through": 2, "reason": "backwards"},
         {"beat": 2, "line": 4, "through": 5, "reason": "  shows   the road  "},
-        {"beat": 1, "line": 2, "through": 3, "reason": "beats go up, so this later one is out"},
+        {"beat": 2, "line": 2, "through": 3, "reason": "duplicate beat id is rejected"},
         {"beat": 3, "line": 2, "through": 3, "reason": "too little file left"},
         {"beat": 3, "line": 4, "through": 4, "reason": "overlaps"},
         {"beat": 3, "line": 2, "through": 2, "reason": "one short line"},

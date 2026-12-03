@@ -20,6 +20,12 @@ class StudioController : public QObject {
     Q_PROPERTY(QString projectPath READ projectPath NOTIFY edlChanged)
     Q_PROPERTY(QString title READ title WRITE setTitle NOTIFY edlChanged)
     Q_PROPERTY(QString prompt READ prompt NOTIFY edlChanged)
+    Q_PROPERTY(QString editMode READ editMode NOTIFY edlChanged)
+    Q_PROPERTY(QString motion READ motion NOTIFY edlChanged)
+    Q_PROPERTY(QString previewAudioPath READ previewAudioPath NOTIFY edlChanged)
+    Q_PROPERTY(double sourceDuration READ sourceDuration NOTIFY edlChanged)
+    Q_PROPERTY(int cutCount READ cutCount NOTIFY edlChanged)
+    Q_PROPERTY(QString syncWarning READ syncWarning NOTIFY edlChanged)
     Q_PROPERTY(double pacing READ pacing NOTIFY edlChanged)
     Q_PROPERTY(double visualEnergy READ visualEnergy NOTIFY edlChanged)
     Q_PROPERTY(double audioPolish READ audioPolish NOTIFY edlChanged)
@@ -51,6 +57,12 @@ public:
     QString title() const;
     void setTitle(const QString &t);
     QString prompt() const;
+    QString editMode() const;
+    QString motion() const;
+    QString previewAudioPath() const;
+    double sourceDuration() const;
+    int cutCount() const;
+    QString syncWarning() const;
     double pacing() const;
     double visualEnergy() const;
     double audioPolish() const;
@@ -82,6 +94,8 @@ public:
     Q_INVOKABLE void cycleStagedClipRole(int index);
     Q_INVOKABLE void clearStagedClips();
     Q_INVOKABLE void runAiCut();
+    Q_INVOKABLE void setEditMode(const QString &mode);
+    Q_INVOKABLE void setMotion(const QString &mode);
     Q_INVOKABLE void applyDials(double pacing, double visualEnergy, double audioPolish, const QString &look);
     Q_INVOKABLE void sendDirectorPrompt(const QString &promptText);
 
@@ -140,6 +154,7 @@ private:
     int findSecondCameraId(int primaryClipId) const;
 
     void startEngineJob(JobKind kind, const QStringList &args, const QString &statusLabel, const QString &extraOutPath = QString());
+    void rebuildLocalTimeline();
     void runDebouncedDirect();
 
     void syncStagedClipsFromEdl();

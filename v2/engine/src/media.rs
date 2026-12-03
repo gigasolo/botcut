@@ -342,3 +342,115 @@ pub fn slice_broll(
 
     Ok(beats)
 }
+
+fn find_yunet_model() -> Option<std::path::PathBuf> {
+    if let Ok(env_p) = std::env::var("BOTCUT_YUNET_MODEL") {
+        let p = std::path::PathBuf::from(env_p);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let mut candidates = vec![
+        std::path::PathBuf::from("cli/botcut/data/face_detection_yunet_2023mar.onnx"),
+        std::path::PathBuf::from("../cli/botcut/data/face_detection_yunet_2023mar.onnx"),
+        std::path::PathBuf::from("../../cli/botcut/data/face_detection_yunet_2023mar.onnx"),
+        std::path::PathBuf::from("/usr/share/botcut/face_detection_yunet_2023mar.onnx"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("../../../../cli/botcut/data/face_detection_yunet_2023mar.onnx"));
+            candidates.push(dir.join("../../../cli/botcut/data/face_detection_yunet_2023mar.onnx"));
+        }
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
+fn find_python_for_cv2() -> String {
+    let mut candidates = vec![
+        std::path::PathBuf::from("cli/.venv/bin/python3"),
+        std::path::PathBuf::from("../cli/.venv/bin/python3"),
+        std::path::PathBuf::from("../../cli/.venv/bin/python3"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("../../../../cli/.venv/bin/python3"));
+        }
+    }
+    for c in candidates {
+        if c.exists() {
+            return c.to_string_lossy().to_string();
+        }
+    }
+    "python3".to_string()
+}
+
+/// Detect normalized speaker eye point (eye_x, eye_y in 0..1) using YuNet ONNX.
+/// Falls back to upper-third framing (0.50, 0.34) when no face or OpenCV is available.
+pub fn detect_eye_point(src: &Path, sample_ts: f64, cache_dir: &Path) -> (f64, f64) {
+    let fallback = (0.50, 0.34);
+    let model = match find_yunet_model() {
+        Some(m) => m,
+        None => return fallback,
+    };
+    let _ = fs::create_dir_all(cache_dir);
+    let frame_jpg = cache_dir.join(format!("eye_probe_{:.0}.jpg", sample_ts * 1000.0));
+    let ok = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            &format!("{:.3}", sample_ts.max(0.0)),
+            "-i",
+        ])
+        .arg(src)
+        .args(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4"])
+        .arg(&frame_jpg)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if !ok || !frame_jpg.exists() {
+        return fallback;
+    }
+
+    let script = r#"
+import sys, cv2
+img = cv2.imread(sys.argv[1])
+if img is None:
+    sys.exit(1)
+h, w = img.shape[:2]
+det = cv2.FaceDetectorYN.create(sys.argv[2], "", (w, h), 0.6, 0.3, 10)
+_, faces = det.detect(img)
+if faces is None or len(faces) == 0:
+    sys.exit(1)
+best = max(faces, key=lambda f: float(f[2] * f[3]) * float(f[14]))
+ex = 0.5 * (float(best[4]) + float(best[6])) / float(w)
+ey = 0.5 * (float(best[5]) + float(best[7])) / float(h)
+print(f"{ex:.4f} {ey:.4f}")
+"#;
+
+    let py = find_python_for_cv2();
+    let out = Command::new(&py)
+        .args(["-c", script])
+        .arg(&frame_jpg)
+        .arg(&model)
+        .output();
+    let _ = fs::remove_file(&frame_jpg);
+
+    if let Ok(o) = out {
+        if o.status.success() {
+            let s = String::from_utf8_lossy(&o.stdout);
+            let parts: Vec<&str> = s.split_whitespace().collect();
+            if parts.len() >= 2 {
+                if let (Ok(ex), Ok(ey)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
+                    if ex.is_finite() && ey.is_finite() {
+                        return (ex.clamp(0.20, 0.80), ey.clamp(0.15, 0.65));
+                    }
+                }
+            }
+        }
+    }
+    fallback
+}

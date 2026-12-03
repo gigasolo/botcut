@@ -32,6 +32,7 @@ pub fn align_text_to_speech(text: &str, speech_segments: &[(f64, f64)]) -> Vec<T
                 start: i as f64 * step,
                 end: (i + 1) as f64 * step,
                 cut: false,
+                cut_reason: String::new(),
             })
             .collect();
         return vec![TranscriptSegment {
@@ -72,6 +73,7 @@ pub fn align_text_to_speech(text: &str, speech_segments: &[(f64, f64)]) -> Vec<T
                 start: s + i as f64 * step,
                 end: s + (i + 1) as f64 * step,
                 cut: false,
+                cut_reason: String::new(),
             })
             .collect();
 
@@ -101,6 +103,7 @@ pub fn vad_fallback_segments(speech_segments: &[(f64, f64)]) -> Vec<TranscriptSe
                     start: s + wi as f64 * step,
                     end: s + (wi + 1) as f64 * step,
                     cut: false,
+                    cut_reason: String::new(),
                 })
                 .collect();
             TranscriptSegment {
@@ -165,7 +168,7 @@ fn parse_whisper_json(
                     }
                     let s = w.get_f64("start").unwrap_or(0.0);
                     let e = w.get_f64("end").unwrap_or(s + 0.15).max(s + 0.02);
-                    Some(Word { text: t, start: s, end: e, cut: false })
+                    Some(Word { text: t, start: s, end: e, cut: false, cut_reason: String::new() })
                 })
                 .collect();
             if !words.is_empty() {
@@ -191,6 +194,7 @@ fn parse_whisper_json(
                         start: w.get_f64("start").unwrap_or(0.0),
                         end: w.get_f64("end").unwrap_or(0.0),
                         cut: false,
+                        cut_reason: String::new(),
                     });
                 }
             }
@@ -221,6 +225,7 @@ fn parse_whisper_json(
                                 start: w.get_f64("start").unwrap_or(s),
                                 end: w.get_f64("end").unwrap_or(e),
                                 cut: false,
+                                cut_reason: String::new(),
                             })
                         }
                     })
@@ -244,6 +249,7 @@ fn parse_whisper_json(
                         start: s + i as f64 * step,
                         end: s + (i + 1) as f64 * step,
                         cut: false,
+                        cut_reason: String::new(),
                     })
                     .collect();
             }

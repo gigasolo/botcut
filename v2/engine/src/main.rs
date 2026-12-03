@@ -28,8 +28,8 @@ fn usage() {
     eprintln!(
         "BotCut v2 Engine (pure Rust)\n\n\
          Usage:\n\
-         \x20 botcut-engine ingest <file1> [file2 ...] --out <project.edl.json> [--stt superwhisper|xai|local|auto] [--broll <file>] [--music <file>] [--prompt \"...\"]\n\
-         \x20 botcut-engine direct <project.edl.json> [--prompt \"...\"] [--pacing 0.0..1.0] [--energy 0.0..1.0] [--polish 0.0..1.0] [--look clean|cinema|social]\n\
+         \x20 botcut-engine ingest <file1> [file2 ...] --out <project.edl.json> [--stt superwhisper|xai|local|auto] [--edit light|tight] [--motion subtle|off] [--broll <file>] [--music <file>] [--prompt \"...\"]\n\
+         \x20 botcut-engine direct <project.edl.json> [--edit light|tight] [--motion subtle|off] [--rebuild-only] [--prompt \"...\"] [--pacing 0.0..1.0] [--energy 0.0..1.0] [--polish 0.0..1.0] [--look clean|cinema|social]\n\
          \x20 botcut-engine export <project.edl.json> --out <movie.mp4> [--captions]\n\
          \x20 botcut-engine play <project.edl.json>"
     );
@@ -40,6 +40,8 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
     let mut broll_inputs: Vec<PathBuf> = Vec::new();
     let mut out_path: Option<PathBuf> = None;
     let mut stt_backend = "auto".to_string();
+    let mut edit_mode = "light".to_string();
+    let mut motion = "subtle".to_string();
     let mut music_path = String::new();
     let mut prompt = String::new();
 
@@ -55,6 +57,22 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
             "--stt" => {
                 i += 1;
                 stt_backend = args.get(i).ok_or("--stt requires a backend")?.clone();
+            }
+            "--edit" => {
+                i += 1;
+                let m = args.get(i).ok_or("--edit requires light|tight")?;
+                match m.as_str() {
+                    "light" | "tight" => edit_mode = m.clone(),
+                    _ => return Err(format!("Unsupported --edit '{}', expected light|tight", m)),
+                }
+            }
+            "--motion" => {
+                i += 1;
+                let m = args.get(i).ok_or("--motion requires subtle|off")?;
+                match m.as_str() {
+                    "subtle" | "off" => motion = m.clone(),
+                    _ => return Err(format!("Unsupported --motion '{}', expected subtle|off", m)),
+                }
             }
             "--broll" => {
                 i += 1;
@@ -97,6 +115,8 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
     let mut project = Project::default();
     project.prompt = prompt;
     project.music_path = music_path;
+    project.dials.edit_mode = edit_mode;
+    project.dials.motion = motion;
     if let Some(stem) = inputs[0].file_stem().and_then(|s| s.to_str()) {
         project.title = stem.to_string();
     }
@@ -140,6 +160,7 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
         };
         let mut sync_of = -1i64;
         let mut sync_offset = 0.0f64;
+        let mut sync_confidence = if idx == 0 { 1.0 } else { 0.0 };
 
         if info.has_audio {
             eprintln!("[ingest] Decoding 48 kHz audio for {}...", name);
@@ -150,13 +171,15 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
             rms_db = vad.median_rms_db;
 
             if idx == 0 {
+                project.silences = vad.silences.clone();
                 main_clip_id = Some(clip_id);
                 main_wav_buf = Some(buf);
                 main_vad = Some(vad);
             } else if let (Some(ref mbuf), Some(mid)) = (&main_wav_buf, main_clip_id) {
                 eprintln!("[ingest] Checking multi-cam audio sync for {}...", name);
                 let sync = dsp::sync_second_camera(mbuf, &buf);
-                if sync.confidence > 0.35 {
+                sync_confidence = sync.confidence;
+                if sync.confidence >= 0.45 {
                     eprintln!(
                         "[ingest] Synced {} as Cam B (offset {:+.3}s, confidence {:.2})",
                         name, sync.offset_secs, sync.confidence
@@ -166,6 +189,15 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
                     sync_offset = sync.offset_secs;
                 } else if vad.speech.is_empty() {
                     role = "broll".to_string();
+                } else {
+                    eprintln!(
+                        "[ingest] Weak 2-cam sync for {} (confidence {:.2}) — staying single-camera.",
+                        name, sync.confidence
+                    );
+                    project.sync_warning = format!(
+                        "Second camera ({}) did not lock — editing single-camera.",
+                        name
+                    );
                 }
             }
         } else {
@@ -175,6 +207,13 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
                 "broll".to_string()
             };
         }
+
+        let sample_ts = (info.duration * 0.25).clamp(0.5, (info.duration - 0.5).max(0.0));
+        let (eye_x, eye_y) = if role == "main" || role == "angle" {
+            media::detect_eye_point(&abs, sample_ts, &cache_dir)
+        } else {
+            (0.50, 0.34)
+        };
 
         project.clips.push(Clip {
             id: clip_id,
@@ -187,6 +226,9 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
             fps: info.fps,
             sync_of,
             sync_offset,
+            sync_confidence,
+            eye_x,
+            eye_y,
             rms_db,
             waveform,
         });
@@ -225,6 +267,9 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
             fps: info.fps,
             sync_of: -1,
             sync_offset: 0.0,
+            sync_confidence: 0.0,
+            eye_x: 0.50,
+            eye_y: 0.34,
             rms_db,
             waveform,
         });
@@ -294,6 +339,7 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
                 end: seg.end,
                 text: seg.text,
                 keep: true,
+                cut_reason: String::new(),
                 take_group: 0,
                 take_index: 1,
                 take_count: 1,
@@ -311,6 +357,14 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
     // Run initial Director + Cinematographer pass
     eprintln!("[ingest] Running Director + Cinematographer pass...");
     director::direct_project(&mut project)?;
+
+    // Mix crossfaded preview audio so live playback plays the real room-tone joins
+    if !project.timeline.is_empty() {
+        let preview_wav = cache_dir.join("preview_mix.wav");
+        if dsp::mix_timeline(&project, &cache_dir, &preview_wav).is_ok() {
+            project.preview_audio = preview_wav.to_string_lossy().to_string();
+        }
+    }
 
     project.save(&out_edl_abs)?;
     println!(
@@ -330,12 +384,39 @@ fn cmd_direct(args: &[String]) -> Result<(), String> {
     let edl_path = abs_path(Path::new(&args[0]));
     let mut project = Project::load(&edl_path)?;
 
+    let mut rebuild_only = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--rebuild-only" => {
+                rebuild_only = true;
+            }
+            "--edit" => {
+                i += 1;
+                let m = args.get(i).ok_or("--edit requires light|tight")?;
+                match m.as_str() {
+                    "light" | "tight" => {
+                        project.dials.edit_mode = m.clone();
+                        project.dials.pacing = if m == "tight" { 0.8 } else { 0.45 };
+                    }
+                    _ => return Err(format!("Unsupported --edit '{}', expected light|tight", m)),
+                }
+            }
+            "--motion" => {
+                i += 1;
+                let m = args.get(i).ok_or("--motion requires subtle|off")?;
+                match m.as_str() {
+                    "subtle" | "off" => {
+                        project.dials.motion = m.clone();
+                        project.dials.visual_energy = if m == "off" { 0.0 } else { 0.45 };
+                    }
+                    _ => return Err(format!("Unsupported --motion '{}', expected subtle|off", m)),
+                }
+            }
             "--prompt" => {
                 i += 1;
                 project.prompt = args.get(i).ok_or("--prompt requires a value")?.clone();
+                project.director_cache_hash.clear(); // force re-direct on new prompt
             }
             "--pacing" => {
                 i += 1;
@@ -345,6 +426,11 @@ fn cmd_direct(args: &[String]) -> Result<(), String> {
                     .parse::<f64>()
                     .map_err(|_| "Invalid --pacing value")?
                     .clamp(0.0, 1.0);
+                project.dials.edit_mode = if project.dials.pacing >= 0.65 {
+                    "tight".to_string()
+                } else {
+                    "light".to_string()
+                };
             }
             "--energy" => {
                 i += 1;
@@ -354,6 +440,11 @@ fn cmd_direct(args: &[String]) -> Result<(), String> {
                     .parse::<f64>()
                     .map_err(|_| "Invalid --energy value")?
                     .clamp(0.0, 1.0);
+                project.dials.motion = if project.dials.visual_energy <= 0.05 {
+                    "off".to_string()
+                } else {
+                    "subtle".to_string()
+                };
             }
             "--polish" => {
                 i += 1;
@@ -377,7 +468,24 @@ fn cmd_direct(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    director::direct_project(&mut project)?;
+    if rebuild_only {
+        director::rebuild_timeline(&mut project)?;
+    } else {
+        director::direct_project(&mut project)?;
+    }
+
+    let project_dir = edl_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let cache_dir = project_dir.join("cache");
+    if !project.timeline.is_empty() && cache_dir.exists() {
+        let preview_wav = cache_dir.join("preview_mix.wav");
+        if dsp::mix_timeline(&project, &cache_dir, &preview_wav).is_ok() {
+            project.preview_audio = preview_wav.to_string_lossy().to_string();
+        }
+    }
+
     project.save(&edl_path)?;
     println!(
         "Directed {} timeline segment(s), {} note(s) -> {}",

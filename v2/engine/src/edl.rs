@@ -4,6 +4,8 @@ use std::path::Path;
 
 #[derive(Debug, Clone)]
 pub struct Dials {
+    pub edit_mode: String, // "light" (default) | "tight"
+    pub motion: String,    // "subtle" (default) | "off"
     pub pacing: f64,
     pub visual_energy: f64,
     pub audio_polish: f64,
@@ -13,9 +15,11 @@ pub struct Dials {
 impl Default for Dials {
     fn default() -> Self {
         Self {
-            pacing: 0.6,
-            visual_energy: 0.6,
-            audio_polish: 0.75,
+            edit_mode: "light".to_string(),
+            motion: "subtle".to_string(),
+            pacing: 0.45,
+            visual_energy: 0.45,
+            audio_polish: 0.85,
             look: "clean".to_string(),
         }
     }
@@ -48,6 +52,9 @@ pub struct Clip {
     pub fps: f64,
     pub sync_of: i64,
     pub sync_offset: f64,
+    pub sync_confidence: f64,
+    pub eye_x: f64,
+    pub eye_y: f64,
     pub rms_db: f64,
     pub waveform: Vec<f64>,
 }
@@ -68,6 +75,7 @@ pub struct Word {
     pub start: f64,
     pub end: f64,
     pub cut: bool,
+    pub cut_reason: String,
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +87,7 @@ pub struct Line {
     pub end: f64,
     pub text: String,
     pub keep: bool,
+    pub cut_reason: String,
     pub take_group: i64,
     pub take_index: i64,
     pub take_count: i64,
@@ -94,6 +103,7 @@ pub struct Line {
 pub struct TimelineEntry {
     pub id: usize,
     pub line_id: usize,
+    pub line_ids: Vec<usize>,
     pub source_clip_id: usize,
     pub audio_clip_id: usize,
     pub source_start: f64,
@@ -102,8 +112,12 @@ pub struct TimelineEntry {
     pub video_start: f64,
     pub video_end: f64,
     pub kind: String,
+    pub join_kind: String, // "start" | "pause" | "word" | "retake"
+    pub air_before: f64,
     pub lcut: f64,
     pub zoom: f64,
+    pub eye_x: f64,
+    pub eye_y: f64,
     pub timeline_start: f64,
     pub timeline_end: f64,
     pub label: String,
@@ -125,6 +139,12 @@ pub struct Project {
     pub dials: Dials,
     pub stt_backend: String,
     pub music_path: String,
+    pub preview_audio: String,
+    pub sync_warning: String,
+    pub director_cache_hash: String,
+    pub source_duration: f64,
+    pub cut_count: usize,
+    pub silences: Vec<(f64, f64)>,
     pub gpu: GpuInfo,
     pub clips: Vec<Clip>,
     pub broll_beats: Vec<BrollBeat>,
@@ -142,6 +162,12 @@ impl Default for Project {
             dials: Dials::default(),
             stt_backend: "auto".to_string(),
             music_path: String::new(),
+            preview_audio: String::new(),
+            sync_warning: String::new(),
+            director_cache_hash: String::new(),
+            source_duration: 0.0,
+            cut_count: 0,
+            silences: Vec::new(),
             gpu: GpuInfo::default(),
             clips: Vec::new(),
             broll_beats: Vec::new(),
@@ -187,6 +213,11 @@ impl Project {
 
     pub fn to_json(&self) -> JsonValue {
         let dials = JsonValue::Object(vec![
+            (
+                "edit_mode".into(),
+                JsonValue::String(self.dials.edit_mode.clone()),
+            ),
+            ("motion".into(), JsonValue::String(self.dials.motion.clone())),
             ("pacing".into(), JsonValue::Number(round3(self.dials.pacing))),
             (
                 "visual_energy".into(),
@@ -225,6 +256,12 @@ impl Project {
                             "sync_offset".into(),
                             JsonValue::Number(round3(c.sync_offset)),
                         ),
+                        (
+                            "sync_confidence".into(),
+                            JsonValue::Number(round3(c.sync_confidence)),
+                        ),
+                        ("eye_x".into(), JsonValue::Number(round3(c.eye_x))),
+                        ("eye_y".into(), JsonValue::Number(round3(c.eye_y))),
                         ("rms_db".into(), JsonValue::Number(round3(c.rms_db))),
                         (
                             "waveform".into(),
@@ -269,6 +306,7 @@ impl Project {
                                     ("start".into(), JsonValue::Number(round3(w.start))),
                                     ("end".into(), JsonValue::Number(round3(w.end))),
                                     ("cut".into(), JsonValue::Bool(w.cut)),
+                                    ("cut_reason".into(), JsonValue::String(w.cut_reason.clone())),
                                 ])
                             })
                             .collect(),
@@ -281,6 +319,7 @@ impl Project {
                         ("end".into(), JsonValue::Number(round3(l.end))),
                         ("text".into(), JsonValue::String(l.text.clone())),
                         ("keep".into(), JsonValue::Bool(l.keep)),
+                        ("cut_reason".into(), JsonValue::String(l.cut_reason.clone())),
                         ("take_group".into(), JsonValue::Number(l.take_group as f64)),
                         ("take_index".into(), JsonValue::Number(l.take_index as f64)),
                         ("take_count".into(), JsonValue::Number(l.take_count as f64)),
@@ -309,6 +348,15 @@ impl Project {
                         ("id".into(), JsonValue::Number(t.id as f64)),
                         ("line_id".into(), JsonValue::Number(t.line_id as f64)),
                         (
+                            "line_ids".into(),
+                            JsonValue::Array(
+                                t.line_ids
+                                    .iter()
+                                    .map(|&id| JsonValue::Number(id as f64))
+                                    .collect(),
+                            ),
+                        ),
+                        (
                             "source_clip_id".into(),
                             JsonValue::Number(t.source_clip_id as f64),
                         ),
@@ -331,8 +379,12 @@ impl Project {
                         ),
                         ("video_end".into(), JsonValue::Number(round3(t.video_end))),
                         ("kind".into(), JsonValue::String(t.kind.clone())),
+                        ("join_kind".into(), JsonValue::String(t.join_kind.clone())),
+                        ("air_before".into(), JsonValue::Number(round3(t.air_before))),
                         ("lcut".into(), JsonValue::Number(round3(t.lcut))),
                         ("zoom".into(), JsonValue::Number(round3(t.zoom))),
+                        ("eye_x".into(), JsonValue::Number(round3(t.eye_x))),
+                        ("eye_y".into(), JsonValue::Number(round3(t.eye_y))),
                         (
                             "timeline_start".into(),
                             JsonValue::Number(round3(t.timeline_start)),
@@ -361,6 +413,18 @@ impl Project {
                 .collect(),
         );
 
+        let silences = JsonValue::Array(
+            self.silences
+                .iter()
+                .map(|&(s, e)| {
+                    JsonValue::Array(vec![
+                        JsonValue::Number(round3(s)),
+                        JsonValue::Number(round3(e)),
+                    ])
+                })
+                .collect(),
+        );
+
         JsonValue::Object(vec![
             ("version".into(), JsonValue::Number(self.version as f64)),
             ("title".into(), JsonValue::String(self.title.clone())),
@@ -374,6 +438,24 @@ impl Project {
                 "music_path".into(),
                 JsonValue::String(self.music_path.clone()),
             ),
+            (
+                "preview_audio".into(),
+                JsonValue::String(self.preview_audio.clone()),
+            ),
+            (
+                "sync_warning".into(),
+                JsonValue::String(self.sync_warning.clone()),
+            ),
+            (
+                "director_cache_hash".into(),
+                JsonValue::String(self.director_cache_hash.clone()),
+            ),
+            (
+                "source_duration".into(),
+                JsonValue::Number(round3(self.source_duration)),
+            ),
+            ("cut_count".into(), JsonValue::Number(self.cut_count as f64)),
+            ("silences".into(), silences),
             ("gpu".into(), gpu),
             ("clips".into(), clips),
             ("broll_beats".into(), broll_beats),
@@ -393,12 +475,41 @@ impl Project {
         p.prompt = val.get_str("prompt").unwrap_or("").to_string();
         p.stt_backend = val.get_str("stt_backend").unwrap_or("auto").to_string();
         p.music_path = val.get_str("music_path").unwrap_or("").to_string();
+        p.preview_audio = val.get_str("preview_audio").unwrap_or("").to_string();
+        p.sync_warning = val.get_str("sync_warning").unwrap_or("").to_string();
+        p.director_cache_hash = val.get_str("director_cache_hash").unwrap_or("").to_string();
+        p.source_duration = val.get_f64("source_duration").unwrap_or(0.0);
+        p.cut_count = val.get_usize("cut_count").unwrap_or(0);
+
+        if let Some(arr) = val.get_array("silences") {
+            for item in arr {
+                if let Some(pair) = item.as_array() {
+                    if pair.len() >= 2 {
+                        if let (Some(s), Some(e)) = (pair[0].as_f64(), pair[1].as_f64()) {
+                            p.silences.push((s, e));
+                        }
+                    }
+                }
+            }
+        }
 
         if let Some(d) = val.get("dials") {
+            let pacing = d.get_f64("pacing").unwrap_or(0.45).clamp(0.0, 1.0);
+            let visual_energy = d.get_f64("visual_energy").unwrap_or(0.45).clamp(0.0, 1.0);
+            let edit_mode = d
+                .get_str("edit_mode")
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| if pacing >= 0.7 { "tight" } else { "light" }.to_string());
+            let motion = d
+                .get_str("motion")
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| if visual_energy <= 0.05 { "off" } else { "subtle" }.to_string());
             p.dials = Dials {
-                pacing: d.get_f64("pacing").unwrap_or(0.6).clamp(0.0, 1.0),
-                visual_energy: d.get_f64("visual_energy").unwrap_or(0.6).clamp(0.0, 1.0),
-                audio_polish: d.get_f64("audio_polish").unwrap_or(0.75).clamp(0.0, 1.0),
+                edit_mode,
+                motion,
+                pacing,
+                visual_energy,
+                audio_polish: d.get_f64("audio_polish").unwrap_or(0.85).clamp(0.0, 1.0),
                 look: d.get_str("look").unwrap_or("clean").to_string(),
             };
         }
@@ -427,6 +538,9 @@ impl Project {
                     fps: item.get_f64("fps").unwrap_or(30.0),
                     sync_of: item.get_i64("sync_of").unwrap_or(-1),
                     sync_offset: item.get_f64("sync_offset").unwrap_or(0.0),
+                    sync_confidence: item.get_f64("sync_confidence").unwrap_or(0.0),
+                    eye_x: item.get_f64("eye_x").unwrap_or(0.5),
+                    eye_y: item.get_f64("eye_y").unwrap_or(0.34),
                     rms_db: item.get_f64("rms_db").unwrap_or(-20.0),
                     waveform,
                 });
@@ -457,6 +571,7 @@ impl Project {
                                 start: w.get_f64("start").unwrap_or(0.0),
                                 end: w.get_f64("end").unwrap_or(0.0),
                                 cut: w.get_bool("cut").unwrap_or(false),
+                                cut_reason: w.get_str("cut_reason").unwrap_or("").to_string(),
                             })
                             .collect()
                     })
@@ -470,6 +585,7 @@ impl Project {
                     end: item.get_f64("end").unwrap_or(0.0),
                     text: item.get_str("text").unwrap_or("").to_string(),
                     keep: item.get_bool("keep").unwrap_or(true),
+                    cut_reason: item.get_str("cut_reason").unwrap_or("").to_string(),
                     take_group: item.get_i64("take_group").unwrap_or(0),
                     take_index: item.get_i64("take_index").unwrap_or(1),
                     take_count: item.get_i64("take_count").unwrap_or(1),
@@ -488,9 +604,20 @@ impl Project {
                 let source_clip_id = item.get_usize("source_clip_id").unwrap_or(0);
                 let source_start = item.get_f64("source_start").unwrap_or(0.0);
                 let source_end = item.get_f64("source_end").unwrap_or(0.0);
+                let line_id = item.get_usize("line_id").unwrap_or(0);
+                let line_ids = item
+                    .get_array("line_ids")
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_f64().map(|n| n as usize))
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|v: &Vec<usize>| !v.is_empty())
+                    .unwrap_or_else(|| vec![line_id]);
                 p.timeline.push(TimelineEntry {
                     id: item.get_usize("id").unwrap_or(idx),
-                    line_id: item.get_usize("line_id").unwrap_or(0),
+                    line_id,
+                    line_ids,
                     source_clip_id,
                     audio_clip_id: item.get_usize("audio_clip_id").unwrap_or(source_clip_id),
                     source_start,
@@ -499,8 +626,12 @@ impl Project {
                     video_start: item.get_f64("video_start").unwrap_or(source_start),
                     video_end: item.get_f64("video_end").unwrap_or(source_end),
                     kind: item.get_str("kind").unwrap_or("main").to_string(),
+                    join_kind: item.get_str("join_kind").unwrap_or("pause").to_string(),
+                    air_before: item.get_f64("air_before").unwrap_or(0.0),
                     lcut: item.get_f64("lcut").unwrap_or(0.0),
                     zoom: item.get_f64("zoom").unwrap_or(1.0),
+                    eye_x: item.get_f64("eye_x").unwrap_or(0.5),
+                    eye_y: item.get_f64("eye_y").unwrap_or(0.34),
                     timeline_start: item.get_f64("timeline_start").unwrap_or(0.0),
                     timeline_end: item.get_f64("timeline_end").unwrap_or(0.0),
                     label: item.get_str("label").unwrap_or("").to_string(),
@@ -593,6 +724,9 @@ mod tests {
             fps: 30.0,
             sync_of: -1,
             sync_offset: 0.0,
+            sync_confidence: 1.0,
+            eye_x: 0.5,
+            eye_y: 0.34,
             rms_db: -18.0,
             waveform: vec![0.1, 0.5],
         });
@@ -607,12 +741,16 @@ mod tests {
             fps: 30.0,
             sync_of: 0,
             sync_offset: 1.5,
+            sync_confidence: 0.9,
+            eye_x: 0.5,
+            eye_y: 0.34,
             rms_db: -19.0,
             waveform: vec![0.2, 0.6],
         });
         p.timeline.push(TimelineEntry {
             id: 0,
             line_id: 0,
+            line_ids: vec![0],
             source_clip_id: 0,
             audio_clip_id: 0,
             source_start: 1.0,
@@ -621,8 +759,12 @@ mod tests {
             video_start: 1.0,
             video_end: 4.0,
             kind: "main".into(),
+            join_kind: "start".into(),
+            air_before: 0.0,
             lcut: 0.0,
             zoom: 1.0,
+            eye_x: 0.5,
+            eye_y: 0.34,
             timeline_start: 0.0,
             timeline_end: 3.0,
             label: "Line 1".into(),
@@ -636,6 +778,7 @@ mod tests {
         p.timeline.push(TimelineEntry {
             id: 1,
             line_id: 1,
+            line_ids: vec![1],
             source_clip_id: 0,
             audio_clip_id: 0,
             source_start: 5.0,
@@ -644,8 +787,12 @@ mod tests {
             video_start: 6.5,
             video_end: 10.5,
             kind: "angle".into(),
-            lcut: 0.35,
+            join_kind: "pause".into(),
+            air_before: 0.35,
+            lcut: 0.22,
             zoom: 1.0,
+            eye_x: 0.5,
+            eye_y: 0.34,
             timeline_start: 3.0,
             timeline_end: 7.0,
             label: "Line 2".into(),

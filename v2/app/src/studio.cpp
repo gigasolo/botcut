@@ -103,6 +103,40 @@ QString StudioController::prompt() const {
     return m_edl.value("prompt").toString();
 }
 
+QString StudioController::editMode() const {
+    return m_edl.value("dials").toObject().value("edit_mode").toString(QStringLiteral("light"));
+}
+
+QString StudioController::motion() const {
+    return m_edl.value("dials").toObject().value("motion").toString(QStringLiteral("subtle"));
+}
+
+QString StudioController::previewAudioPath() const {
+    return m_edl.value("preview_audio").toString();
+}
+
+double StudioController::sourceDuration() const {
+    double sd = m_edl.value("source_duration").toDouble(0.0);
+    if (sd > 0.0) return sd;
+    for (const QVariant &v : m_clipsCache) {
+        QVariantMap c = v.toMap();
+        if (c.value("role").toString() == "main") {
+            return c.value("duration").toDouble();
+        }
+    }
+    return 0.0;
+}
+
+int StudioController::cutCount() const {
+    int c = m_edl.value("cut_count").toInt(-1);
+    if (c >= 0) return c;
+    return std::max(0, static_cast<int>(m_timelineCache.size()) - 1);
+}
+
+QString StudioController::syncWarning() const {
+    return m_edl.value("sync_warning").toString();
+}
+
 double StudioController::pacing() const {
     return m_edl.value("dials").toObject().value("pacing").toDouble(0.6);
 }
@@ -544,8 +578,19 @@ void StudioController::addDroppedUrls(const QList<QUrl> &urls) {
             paths.append(u.toLocalFile());
         }
     }
-    if (!paths.isEmpty()) {
-        addFiles(paths);
+    if (paths.isEmpty()) {
+        return;
+    }
+    // Single .edl.json loads directly; media files auto-ingest immediately
+    if (paths.size() == 1 && paths.first().endsWith(".edl.json", Qt::CaseInsensitive)) {
+        loadProject(paths.first());
+        return;
+    }
+    m_stagedClips.clear();
+    m_loaded = false;
+    addFiles(paths);
+    if (!m_stagedClips.isEmpty()) {
+        runAiCut();
     }
 }
 
@@ -645,6 +690,53 @@ void StudioController::runAiCut() {
     startEngineJob(JobKind::Ingest, args, QStringLiteral("Analyzing %1 clip(s)…").arg(allPaths.size()));
 }
 
+void StudioController::setEditMode(const QString &mode) {
+    if (!m_loaded || m_projectPath.isEmpty()) {
+        return;
+    }
+    QString m = (mode == "tight") ? QStringLiteral("tight") : QStringLiteral("light");
+    if (m == editMode()) {
+        return;
+    }
+    pushUndoSnapshot();
+    QJsonObject dials = m_edl.value("dials").toObject();
+    dials.insert("edit_mode", m);
+    dials.insert("pacing", m == "tight" ? 0.8 : 0.45);
+    m_edl.insert("dials", dials);
+    saveEdl();
+    rebuildLocalTimeline();
+}
+
+void StudioController::setMotion(const QString &mode) {
+    if (!m_loaded || m_projectPath.isEmpty()) {
+        return;
+    }
+    QString m = (mode == "off") ? QStringLiteral("off") : QStringLiteral("subtle");
+    if (m == motion()) {
+        return;
+    }
+    pushUndoSnapshot();
+    QJsonObject dials = m_edl.value("dials").toObject();
+    dials.insert("motion", m);
+    dials.insert("visual_energy", m == "off" ? 0.0 : 0.45);
+    m_edl.insert("dials", dials);
+    saveEdl();
+    rebuildLocalTimeline();
+}
+
+void StudioController::rebuildLocalTimeline() {
+    if (!m_loaded || m_projectPath.isEmpty()) {
+        return;
+    }
+    saveEdl();
+    QStringList args;
+    args << "direct" << m_projectPath
+         << "--edit" << editMode()
+         << "--motion" << motion()
+         << "--rebuild-only";
+    startEngineJob(JobKind::Direct, args, QStringLiteral("Updating cut…"));
+}
+
 void StudioController::applyDials(double pacingVal, double visualEnergyVal, double audioPolishVal, const QString &lookVal) {
     if (!m_loaded) {
         return;
@@ -739,10 +831,8 @@ void StudioController::toggleLineKeep(int lineId) {
         return;
     }
     m_edl.insert("lines", lines);
-    rebuildTimelineFromLines();
     saveEdl();
-    rebuildCaches();
-    emit edlChanged();
+    rebuildLocalTimeline();
 }
 
 void StudioController::switchTake(int lineId) {
@@ -787,10 +877,8 @@ void StudioController::switchTake(int lineId) {
     }
 
     m_edl.insert("lines", lines);
-    rebuildTimelineFromLines();
     saveEdl();
-    rebuildCaches();
-    emit edlChanged();
+    rebuildLocalTimeline();
 }
 
 void StudioController::toggleWordCut(int lineId, int wordIndex) {
@@ -820,10 +908,8 @@ void StudioController::toggleWordCut(int lineId, int wordIndex) {
         return;
     }
     m_edl.insert("lines", lines);
-    rebuildTimelineFromLines();
     saveEdl();
-    rebuildCaches();
-    emit edlChanged();
+    rebuildLocalTimeline();
 }
 
 void StudioController::toggleLineCamera(int lineId) {
@@ -986,9 +1072,8 @@ void StudioController::undo() {
     m_redo.append(m_edl);
     m_edl = m_undo.takeLast();
     saveEdl();
-    rebuildCaches();
     emit historyChanged();
-    emit edlChanged();
+    rebuildLocalTimeline();
 }
 
 void StudioController::redo() {
@@ -998,9 +1083,8 @@ void StudioController::redo() {
     m_undo.append(m_edl);
     m_edl = m_redo.takeLast();
     saveEdl();
-    rebuildCaches();
     emit historyChanged();
-    emit edlChanged();
+    rebuildLocalTimeline();
 }
 
 void StudioController::launchMpvPreview() {
@@ -1085,6 +1169,21 @@ QVariantMap StudioController::brollBeatById(int beatId) const {
 double StudioController::timelineTimeForLine(int lineId) const {
     for (const QVariant &v : m_timelineCache) {
         QVariantMap seg = v.toMap();
+        QVariantList ids = seg.value("line_ids").toList();
+        for (const QVariant &idv : ids) {
+            if (idv.toInt() == lineId) {
+                double segSrcStart = seg.value("source_start").toDouble();
+                double segTlStart = seg.value("timeline_start").toDouble();
+                for (const QVariant &lv : m_linesCache) {
+                    QVariantMap lm = lv.toMap();
+                    if (lm.value("id").toInt() == lineId) {
+                        double offset = std::max(0.0, lm.value("start").toDouble() - segSrcStart);
+                        return segTlStart + offset;
+                    }
+                }
+                return segTlStart;
+            }
+        }
         if (seg.value("line_id").toInt() == lineId) {
             return seg.value("timeline_start").toDouble();
         }

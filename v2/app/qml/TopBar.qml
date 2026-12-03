@@ -4,12 +4,10 @@ import QtQuick.Layouts
 
 Rectangle {
     id: root
-    height: 44
+    height: 46
     color: theme.surface
 
-    property bool directorOpen: true
-    property bool burnCaptions: false
-    signal toggleDirector()
+    signal openPromptDialog()
 
     Rectangle {
         anchors.left: parent.left
@@ -21,13 +19,13 @@ Rectangle {
 
     RowLayout {
         anchors.fill: parent
-        anchors.leftMargin: 12
-        anchors.rightMargin: 12
-        spacing: 8
+        anchors.leftMargin: 14
+        anchors.rightMargin: 14
+        spacing: 10
 
-        // App Title
+        // Brand
         RowLayout {
-            spacing: 6
+            spacing: 7
             Rectangle {
                 width: 8
                 height: 8
@@ -35,26 +33,27 @@ Rectangle {
                 color: theme.accent
             }
             Label {
-                text: "BotCut v2"
+                text: "BotCut"
                 font.pixelSize: 13
                 font.weight: Font.DemiBold
                 color: theme.text
             }
         }
 
+        // Editable project title (only when loaded)
         Rectangle {
+            visible: studio.loaded
             width: 1
-            height: 18
+            height: 16
             color: theme.border
         }
 
-        // Editable project title
         TextField {
             id: titleField
             visible: studio.loaded
             text: studio.title
-            Layout.preferredWidth: 180
-            Layout.maximumWidth: 240
+            Layout.preferredWidth: 200
+            Layout.maximumWidth: 280
             height: 28
             font.pixelSize: 12
             font.weight: Font.Medium
@@ -76,72 +75,17 @@ Rectangle {
             }
         }
 
-        Label {
-            visible: !studio.loaded
-            text: "New Studio Project"
-            font.pixelSize: 12
-            color: theme.textMuted
-        }
-
-        // Source clip count badge
-        Rectangle {
-            visible: studio.stagedClips.length > 0
-            radius: 10
-            color: studio.clipsDirty ? theme.accentSoft : theme.surfaceAlt
-            border.width: 1
-            border.color: studio.clipsDirty ? theme.accent : theme.border
-            implicitHeight: 22
-            implicitWidth: clipCountLbl.implicitWidth + 14
-
-            Label {
-                id: clipCountLbl
-                anchors.centerIn: parent
-                text: studio.stagedClips.length + (studio.stagedClips.length === 1 ? " clip" : " clips")
-                      + (studio.clipsDirty && studio.loaded ? " · modified" : "")
-                font.pixelSize: 11
-                color: studio.clipsDirty ? theme.accent : theme.textMuted
-            }
-        }
-
-        // GPU badge
-        Rectangle {
-            radius: 10
-            color: theme.accentSoft
-            border.width: 1
-            border.color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.35)
-            implicitHeight: 22
-            implicitWidth: gpuRow.implicitWidth + 14
-
-            RowLayout {
-                id: gpuRow
-                anchors.centerIn: parent
-                spacing: 5
-                Rectangle {
-                    width: 6
-                    height: 6
-                    radius: 3
-                    color: theme.success
-                }
-                Label {
-                    text: studio.gpuLabel
-                    font.pixelSize: 11
-                    font.weight: Font.Medium
-                    color: theme.accent
-                }
-            }
-        }
-
         Item { Layout.fillWidth: true }
 
-        // Busy indicator + Cancel
+        // Busy pill + Cancel
         Rectangle {
             visible: studio.busy
-            radius: 11
+            radius: 12
             color: theme.surfaceAlt
             border.width: 1
             border.color: theme.accent
             implicitHeight: 26
-            implicitWidth: busyRow.implicitWidth + 14
+            implicitWidth: busyRow.implicitWidth + 16
 
             RowLayout {
                 id: busyRow
@@ -158,11 +102,10 @@ Rectangle {
                     font.pixelSize: 11
                     color: theme.text
                     elide: Text.ElideRight
-                    Layout.maximumWidth: 200
+                    Layout.maximumWidth: 240
                 }
                 ToolButton {
                     text: "Cancel"
-                    font.pixelSize: 11
                     implicitHeight: 20
                     padding: 2
                     contentItem: Label {
@@ -174,7 +117,7 @@ Rectangle {
                     }
                     background: Rectangle {
                         radius: 4
-                        color: parent.hovered ? Qt.rgba(theme.danger.r, theme.danger.g, theme.danger.b, 0.16) : "transparent"
+                        color: parent.hovered ? Qt.rgba(theme.danger.r, theme.danger.g, theme.danger.b, 0.14) : "transparent"
                     }
                     onClicked: studio.cancelJob()
                 }
@@ -183,11 +126,12 @@ Rectangle {
 
         // Undo / Redo
         RowLayout {
+            visible: studio.loaded
             spacing: 4
             Button {
                 id: undoBtn
                 text: "↶"
-                enabled: studio.canUndo
+                enabled: studio.canUndo && !studio.busy
                 implicitWidth: 28
                 implicitHeight: 28
                 ToolTip.visible: hovered
@@ -196,12 +140,12 @@ Rectangle {
                     text: undoBtn.text
                     font.pixelSize: 14
                     color: undoBtn.enabled ? theme.text : theme.textMuted
-                    opacity: undoBtn.enabled ? 1.0 : 0.45
+                    opacity: undoBtn.enabled ? 1.0 : 0.4
                     horizontalAlignment: Text.AlignHCenter
                     verticalAlignment: Text.AlignVCenter
                 }
                 background: Rectangle {
-                    radius: 5
+                    radius: 6
                     color: undoBtn.hovered && undoBtn.enabled ? theme.surfaceHover : theme.surfaceAlt
                     border.width: 1
                     border.color: theme.border
@@ -211,7 +155,7 @@ Rectangle {
             Button {
                 id: redoBtn
                 text: "↷"
-                enabled: studio.canRedo
+                enabled: studio.canRedo && !studio.busy
                 implicitWidth: 28
                 implicitHeight: 28
                 ToolTip.visible: hovered
@@ -220,12 +164,12 @@ Rectangle {
                     text: redoBtn.text
                     font.pixelSize: 14
                     color: redoBtn.enabled ? theme.text : theme.textMuted
-                    opacity: redoBtn.enabled ? 1.0 : 0.45
+                    opacity: redoBtn.enabled ? 1.0 : 0.4
                     horizontalAlignment: Text.AlignHCenter
                     verticalAlignment: Text.AlignVCenter
                 }
                 background: Rectangle {
-                    radius: 5
+                    radius: 6
                     color: redoBtn.hovered && redoBtn.enabled ? theme.surfaceHover : theme.surfaceAlt
                     border.width: 1
                     border.color: theme.border
@@ -234,15 +178,16 @@ Rectangle {
             }
         }
 
-        // Add Footage (always enabled — stages instantly without waiting)
+        // Open video(s)
         Button {
-            id: addBtn
-            text: "+ Add Clips…"
+            id: openBtn
+            text: "Open…"
+            enabled: !studio.busy
             implicitHeight: 28
-            leftPadding: 10
-            rightPadding: 10
+            leftPadding: 12
+            rightPadding: 12
             contentItem: Label {
-                text: addBtn.text
+                text: openBtn.text
                 font.pixelSize: 12
                 font.weight: Font.Medium
                 color: theme.text
@@ -251,98 +196,57 @@ Rectangle {
             }
             background: Rectangle {
                 radius: 6
-                color: addBtn.hovered ? theme.surfaceHover : theme.surfaceAlt
+                color: openBtn.hovered ? theme.surfaceHover : theme.surfaceAlt
                 border.width: 1
                 border.color: theme.border
             }
             onClicked: studio.openFilesDialog()
         }
 
-        // Quick Cut with AI CTA when staged clips are ready or modified
+        // Overflow menu (optional 1-sentence director note)
         Button {
-            id: cutAiBtn
-            visible: studio.stagedClips.length > 0 && (!studio.loaded || studio.clipsDirty)
-            text: studio.loaded ? "✦ Re-cut with AI" : "✦ Cut with AI"
+            id: moreBtn
+            visible: studio.loaded
+            text: "⋯"
             enabled: !studio.busy
+            implicitWidth: 28
             implicitHeight: 28
-            leftPadding: 12
-            rightPadding: 12
+            ToolTip.visible: hovered
+            ToolTip.text: "More options"
             contentItem: Label {
-                text: cutAiBtn.text
-                font.pixelSize: 12
-                font.weight: Font.DemiBold
-                color: cutAiBtn.enabled ? theme.bg : theme.textMuted
+                text: moreBtn.text
+                font.pixelSize: 14
+                color: theme.text
                 horizontalAlignment: Text.AlignHCenter
                 verticalAlignment: Text.AlignVCenter
             }
             background: Rectangle {
                 radius: 6
-                color: cutAiBtn.enabled ? (cutAiBtn.hovered ? Qt.lighter(theme.accent, 1.1) : theme.accent) : theme.surfaceAlt
-            }
-            onClicked: studio.runAiCut()
-        }
-
-        // Play in mpv (GPU)
-        Button {
-            id: mpvBtn
-            text: "▶ Play in mpv (GPU)"
-            enabled: studio.loaded && !studio.busy
-            implicitHeight: 28
-            leftPadding: 10
-            rightPadding: 10
-            contentItem: Label {
-                text: mpvBtn.text
-                font.pixelSize: 12
-                font.weight: Font.Medium
-                color: mpvBtn.enabled ? theme.text : theme.textMuted
-                opacity: mpvBtn.enabled ? 1.0 : 0.5
-                horizontalAlignment: Text.AlignHCenter
-                verticalAlignment: Text.AlignVCenter
-            }
-            background: Rectangle {
-                radius: 6
-                color: mpvBtn.hovered && mpvBtn.enabled ? theme.surfaceHover : theme.surfaceAlt
+                color: moreBtn.hovered ? theme.surfaceHover : theme.surfaceAlt
                 border.width: 1
                 border.color: theme.border
             }
-            onClicked: studio.launchMpvPreview()
-        }
+            onClicked: overflowMenu.open()
 
-        // Captions toggle pill for export
-        Button {
-            id: ccBtn
-            text: "CC"
-            checkable: true
-            checked: root.burnCaptions
-            onToggled: root.burnCaptions = checked
-            implicitWidth: 32
-            implicitHeight: 28
-            ToolTip.visible: hovered
-            ToolTip.text: root.burnCaptions ? "Burn captions on export: ON" : "Burn captions on export: OFF"
-            contentItem: Label {
-                text: ccBtn.text
-                font.pixelSize: 11
-                font.weight: Font.DemiBold
-                color: ccBtn.checked ? theme.accent : theme.textMuted
-                horizontalAlignment: Text.AlignHCenter
-                verticalAlignment: Text.AlignVCenter
-            }
-            background: Rectangle {
-                radius: 6
-                color: ccBtn.checked ? theme.accentSoft : theme.surfaceAlt
-                border.width: 1
-                border.color: ccBtn.checked ? theme.accent : theme.border
+            Menu {
+                id: overflowMenu
+                y: moreBtn.height + 4
+                MenuItem {
+                    text: "Director note…"
+                    onTriggered: root.openPromptDialog()
+                }
             }
         }
 
-        // Export MP4
+        // Primary CTA: Export MP4
         Button {
             id: exportBtn
-            text: "Export MP4…"
-            enabled: studio.loaded && !studio.busy
+            visible: studio.loaded
+            text: "Export MP4"
+            enabled: studio.loaded && !studio.busy && studio.timeline.length > 0
             implicitHeight: 28
-            leftPadding: 12
-            rightPadding: 12
+            leftPadding: 14
+            rightPadding: 14
             contentItem: Label {
                 text: exportBtn.text
                 font.pixelSize: 12
@@ -353,35 +257,11 @@ Rectangle {
             }
             background: Rectangle {
                 radius: 6
-                color: exportBtn.enabled ? (exportBtn.hovered ? Qt.lighter(theme.accent, 1.1) : theme.accent) : theme.surfaceAlt
-                border.width: exportBtn.enabled ? 0 : 1
-                border.color: theme.border
+                color: exportBtn.enabled
+                       ? (exportBtn.hovered ? Qt.lighter(theme.accent, 1.1) : theme.accent)
+                       : theme.surfaceAlt
             }
             onClicked: studio.exportFileDialog()
-        }
-
-        // Toggle Director Pane
-        Button {
-            id: dirBtn
-            text: root.directorOpen ? "Director ▸" : "◂ Director"
-            implicitHeight: 28
-            leftPadding: 8
-            rightPadding: 8
-            contentItem: Label {
-                text: dirBtn.text
-                font.pixelSize: 11
-                font.weight: Font.Medium
-                color: root.directorOpen ? theme.accent : theme.textMuted
-                horizontalAlignment: Text.AlignHCenter
-                verticalAlignment: Text.AlignVCenter
-            }
-            background: Rectangle {
-                radius: 6
-                color: root.directorOpen ? theme.accentSoft : theme.surfaceAlt
-                border.width: 1
-                border.color: root.directorOpen ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.4) : theme.border
-            }
-            onClicked: root.toggleDirector()
         }
     }
 }

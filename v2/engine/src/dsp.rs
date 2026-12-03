@@ -764,14 +764,14 @@ pub fn mix_timeline(project: &Project, cache_dir: &Path, out_wav: &Path) -> Resu
         }
         let seg_frames = out_end - out_start;
 
-        // Tight cut (15ms) vs pause join (28ms)
-        let is_pause_join = if idx > 0 {
-            let prev = &project.timeline[idx - 1];
-            seg.audio_clip_id != prev.audio_clip_id || (seg.source_start - prev.source_end).abs() > 0.35
+        // Word cut (12ms), pause/retake join (25ms), opening/closing (15ms)
+        let fade_ms = if idx == 0 {
+            0.015
+        } else if seg.join_kind == "word" {
+            0.012
         } else {
-            false
+            0.025
         };
-        let fade_ms = if is_pause_join { 0.028 } else { 0.015 };
         let fade_frames = ((sr as f64 * fade_ms).round() as usize).min(seg_frames / 3);
 
         if let Some(buf) = clip_audio.get(&seg.audio_clip_id) {

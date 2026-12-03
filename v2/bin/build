@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+echo "[build] Building botcut-engine (release)..."
+(cd "$ROOT/engine" && cargo build --release)
+
+echo "[build] Building botcut-v2 Qt app..."
+(cd "$ROOT/app" && qmake6 botcut-v2.pro && make -j"$(nproc)")
+
+echo "[build] Done."

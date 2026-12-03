@@ -1,0 +1,10 @@
+<RCC>
+    <qresource prefix="/">
+        <file>qml/Main.qml</file>
+        <file>qml/TopBar.qml</file>
+        <file>qml/StoryScriptPane.qml</file>
+        <file>qml/PreviewPane.qml</file>
+        <file>qml/Filmstrip.qml</file>
+        <file>qml/DirectorPane.qml</file>
+    </qresource>
+</RCC>

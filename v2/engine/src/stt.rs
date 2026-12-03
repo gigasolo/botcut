@@ -1,0 +1,437 @@
+use crate::edl::Word;
+use crate::json;
+use std::env;
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct TranscriptSegment {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    pub words: Vec<Word>,
+}
+
+/// Align plain text words proportionally across VAD speech intervals.
+pub fn align_text_to_speech(text: &str, speech_segments: &[(f64, f64)]) -> Vec<TranscriptSegment> {
+    let raw_words: Vec<&str> = text.split_whitespace().collect();
+    if raw_words.is_empty() {
+        return vad_fallback_segments(speech_segments);
+    }
+    if speech_segments.is_empty() {
+        let dur = (raw_words.len() as f64 * 0.35).max(1.0);
+        let step = dur / raw_words.len() as f64;
+        let words = raw_words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| Word {
+                text: (*w).to_string(),
+                start: i as f64 * step,
+                end: (i + 1) as f64 * step,
+                cut: false,
+            })
+            .collect();
+        return vec![TranscriptSegment {
+            start: 0.0,
+            end: dur,
+            text: raw_words.join(" "),
+            words,
+        }];
+    }
+
+    let total_speech: f64 = speech_segments.iter().map(|(s, e)| (e - s).max(0.05)).sum();
+    let mut out = Vec::with_capacity(speech_segments.len());
+    let mut word_idx = 0usize;
+
+    for (seg_i, &(s, e)) in speech_segments.iter().enumerate() {
+        let seg_dur = (e - s).max(0.05);
+        let remaining_words = raw_words.len().saturating_sub(word_idx);
+        if remaining_words == 0 {
+            break;
+        }
+        let take = if seg_i + 1 == speech_segments.len() {
+            remaining_words
+        } else {
+            let frac = seg_dur / total_speech.max(0.05);
+            ((raw_words.len() as f64 * frac).round() as usize)
+                .max(1)
+                .min(remaining_words)
+        };
+        let chunk = &raw_words[word_idx..word_idx + take];
+        word_idx += take;
+
+        let step = seg_dur / chunk.len() as f64;
+        let words = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, w)| Word {
+                text: (*w).to_string(),
+                start: s + i as f64 * step,
+                end: s + (i + 1) as f64 * step,
+                cut: false,
+            })
+            .collect();
+
+        out.push(TranscriptSegment {
+            start: s,
+            end: e,
+            text: chunk.join(" "),
+            words,
+        });
+    }
+    out
+}
+
+pub fn vad_fallback_segments(speech_segments: &[(f64, f64)]) -> Vec<TranscriptSegment> {
+    speech_segments
+        .iter()
+        .enumerate()
+        .map(|(i, &(s, e))| {
+            let label = format!("Speech segment {}", i + 1);
+            let toks: Vec<&str> = label.split_whitespace().collect();
+            let step = (e - s).max(0.1) / toks.len() as f64;
+            let words = toks
+                .iter()
+                .enumerate()
+                .map(|(wi, w)| Word {
+                    text: (*w).to_string(),
+                    start: s + wi as f64 * step,
+                    end: s + (wi + 1) as f64 * step,
+                    cut: false,
+                })
+                .collect();
+            TranscriptSegment {
+                start: s,
+                end: e,
+                text: label,
+                words,
+            }
+        })
+        .collect()
+}
+
+fn group_words_into_segments(words: Vec<Word>) -> Vec<TranscriptSegment> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cur: Vec<Word> = Vec::new();
+    for w in words {
+        if let Some(prev) = cur.last() {
+            let gap = w.start - prev.end;
+            let ends_sentence = prev.text.ends_with('.') || prev.text.ends_with('?') || prev.text.ends_with('!');
+            if gap > 0.55 || (ends_sentence && cur.len() >= 10) || cur.len() >= 28 {
+                let s = cur.first().map(|x| x.start).unwrap_or(0.0);
+                let e = cur.last().map(|x| x.end).unwrap_or(s + 0.1);
+                let text = cur.iter().map(|x| x.text.as_str()).collect::<Vec<_>>().join(" ");
+                out.push(TranscriptSegment { start: s, end: e, text, words: cur });
+                cur = Vec::new();
+            }
+        }
+        cur.push(w);
+    }
+    if !cur.is_empty() {
+        let s = cur.first().map(|x| x.start).unwrap_or(0.0);
+        let e = cur.last().map(|x| x.end).unwrap_or(s + 0.1);
+        let text = cur.iter().map(|x| x.text.as_str()).collect::<Vec<_>>().join(" ");
+        out.push(TranscriptSegment { start: s, end: e, text, words: cur });
+    }
+    out
+}
+
+fn parse_whisper_json(
+    raw: &str,
+    speech_segments: &[(f64, f64)],
+) -> Option<Vec<TranscriptSegment>> {
+    let val = json::parse(raw).ok()?;
+
+    // Case 0: Top-level "words" array with no "segments" (e.g. xAI /v1/stt grok-voice-transcribe-2.0)
+    if val.get_array("segments").is_none() {
+        if let Some(w_arr) = val.get_array("words") {
+            let words: Vec<Word> = w_arr
+                .iter()
+                .filter_map(|w| {
+                    let t = w
+                        .get_str("text")
+                        .or_else(|| w.get_str("word"))
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if t.is_empty() {
+                        return None;
+                    }
+                    let s = w.get_f64("start").unwrap_or(0.0);
+                    let e = w.get_f64("end").unwrap_or(s + 0.15).max(s + 0.02);
+                    Some(Word { text: t, start: s, end: e, cut: false })
+                })
+                .collect();
+            if !words.is_empty() {
+                return Some(group_words_into_segments(words));
+            }
+        }
+    }
+
+    // Case 1: Whisper verbose_json with segments + optional words
+    if let Some(segs) = val.get_array("segments") {
+        let mut all_words: Vec<Word> = Vec::new();
+        if let Some(words_arr) = val.get_array("words") {
+            for w in words_arr {
+                let text = w
+                    .get_str("word")
+                    .or_else(|| w.get_str("text"))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !text.is_empty() {
+                    all_words.push(Word {
+                        text,
+                        start: w.get_f64("start").unwrap_or(0.0),
+                        end: w.get_f64("end").unwrap_or(0.0),
+                        cut: false,
+                    });
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for seg in segs {
+            let s = seg.get_f64("start").unwrap_or(0.0);
+            let e = seg.get_f64("end").unwrap_or(s + 0.5);
+            let text = seg.get_str("text").unwrap_or("").trim().to_string();
+            if text.is_empty() {
+                continue;
+            }
+            let mut words: Vec<Word> = if let Some(wa) = seg.get_array("words") {
+                wa.iter()
+                    .filter_map(|w| {
+                        let t = w
+                            .get_str("word")
+                            .or_else(|| w.get_str("text"))
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(Word {
+                                text: t,
+                                start: w.get_f64("start").unwrap_or(s),
+                                end: w.get_f64("end").unwrap_or(e),
+                                cut: false,
+                            })
+                        }
+                    })
+                    .collect()
+            } else {
+                all_words
+                    .iter()
+                    .filter(|w| w.start >= s - 0.05 && w.end <= e + 0.05)
+                    .cloned()
+                    .collect()
+            };
+
+            if words.is_empty() {
+                let toks: Vec<&str> = text.split_whitespace().collect();
+                let step = (e - s).max(0.1) / toks.len().max(1) as f64;
+                words = toks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| Word {
+                        text: (*w).to_string(),
+                        start: s + i as f64 * step,
+                        end: s + (i + 1) as f64 * step,
+                        cut: false,
+                    })
+                    .collect();
+            }
+
+            out.push(TranscriptSegment {
+                start: s,
+                end: e,
+                text,
+                words,
+            });
+        }
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+
+    // Case 2: JSON with top-level "text" only
+    if let Some(text) = val.get_str("text") {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Some(align_text_to_speech(trimmed, speech_segments));
+        }
+    }
+    None
+}
+
+fn try_superwhisper(wav_path: &Path, speech_segments: &[(f64, f64)]) -> Option<Vec<TranscriptSegment>> {
+    let mut child = Command::new("superwhisper")
+        .arg("transcribe")
+        .arg(wav_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    eprintln!("[stt] superwhisper timed out after 25s; falling back");
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(80));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut buf = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_string(&mut buf);
+    }
+    let stdout = buf.trim().to_string();
+    if stdout.is_empty() {
+        return None;
+    }
+    if stdout.starts_with('{') || stdout.starts_with('[') {
+        // Never treat status JSON (e.g. {"ok":true,"session_id":10}) as a plain-text transcript!
+        return parse_whisper_json(&stdout, speech_segments);
+    }
+    Some(align_text_to_speech(&stdout, speech_segments))
+}
+
+fn try_xai(wav_path: &Path, speech_segments: &[(f64, f64)]) -> Option<Vec<TranscriptSegment>> {
+    let api_key = env::var("XAI_API_KEY").ok()?;
+    if api_key.trim().is_empty() {
+        return None;
+    }
+    // Convert to compact 16 kHz mono FLAC for fast upload to xAI /v1/stt
+    let flac_path = wav_path.with_extension("16k.flac");
+    let flac_ok = Command::new("ffmpeg")
+        .args([
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-i", &wav_path.to_string_lossy(),
+            "-ac", "1", "-ar", "16000", "-c:a", "flac",
+            &flac_path.to_string_lossy(),
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let upload_path = if flac_ok && flac_path.exists() {
+        flac_path.as_path()
+    } else {
+        wav_path
+    };
+    let out = Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "180",
+            "-X",
+            "POST",
+            "https://api.x.ai/v1/stt",
+            "-H",
+            &format!("Authorization: Bearer {}", api_key.trim()),
+            "-F",
+            "model=grok-voice-transcribe-2.0",
+            "-F",
+            "language=en",
+            "-F",
+            "filler_words=true",
+            "-F",
+            &format!("file=@{}", upload_path.display()),
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_whisper_json(&stdout, speech_segments)
+}
+
+fn try_local_faster_whisper(
+    wav_path: &Path,
+    speech_segments: &[(f64, f64)],
+) -> Option<Vec<TranscriptSegment>> {
+    let script = r#"
+import json, sys
+from faster_whisper import WhisperModel
+model = WhisperModel("base", device="cpu", compute_type="int8")
+segs, _ = model.transcribe(sys.argv[1], word_timestamps=True)
+out = []
+for s in segs:
+    words = [{"word": w.word.strip(), "start": w.start, "end": w.end} for w in (s.words or [])]
+    out.append({"start": s.start, "end": s.end, "text": s.text.strip(), "words": words})
+print(json.dumps({"segments": out}))
+"#;
+    let out = Command::new("python3")
+        .args(["-c", script])
+        .arg(wav_path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_whisper_json(&stdout, speech_segments)
+}
+
+/// Pluggable transcription:
+/// - "superwhisper" | "xai" | "local" | "auto"
+/// Always succeeds via VAD-segment fallback when offline or no STT backend is installed.
+pub fn transcribe(
+    wav_path: &Path,
+    backend: &str,
+    speech_segments: &[(f64, f64)],
+) -> (String, Vec<TranscriptSegment>) {
+    match backend {
+        "superwhisper" => {
+            if let Some(s) = try_superwhisper(wav_path, speech_segments) {
+                return ("superwhisper".to_string(), s);
+            }
+            ("vad".to_string(), vad_fallback_segments(speech_segments))
+        }
+        "xai" => {
+            if let Some(s) = try_xai(wav_path, speech_segments) {
+                return ("xai".to_string(), s);
+            }
+            ("vad".to_string(), vad_fallback_segments(speech_segments))
+        }
+        "local" => {
+            if let Some(s) = try_local_faster_whisper(wav_path, speech_segments) {
+                return ("local".to_string(), s);
+            }
+            ("vad".to_string(), vad_fallback_segments(speech_segments))
+        }
+        _ => {
+            // "auto": xai (word-level timestamps if XAI_API_KEY set) -> local -> superwhisper -> VAD fallback
+            if let Some(s) = try_xai(wav_path, speech_segments) {
+                return ("xai".to_string(), s);
+            }
+            if let Some(s) = try_local_faster_whisper(wav_path, speech_segments) {
+                return ("local".to_string(), s);
+            }
+            if let Some(s) = try_superwhisper(wav_path, speech_segments) {
+                return ("superwhisper".to_string(), s);
+            }
+            ("vad".to_string(), vad_fallback_segments(speech_segments))
+        }
+    }
+}

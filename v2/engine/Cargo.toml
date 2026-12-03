@@ -1,0 +1,11 @@
+[package]
+name = "botcut-engine"
+version = "2.0.0"
+edition = "2021"
+description = "BotCut v2 pure-Rust zero-dependency video editing engine"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+strip = true

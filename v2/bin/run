@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP="$ROOT/app/build/botcut-v2"
+
+if [[ ! -x "$APP" ]]; then
+    "$ROOT/bin/build"
+fi
+
+exec "$APP" "$@"

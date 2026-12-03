@@ -1,0 +1,677 @@
+use crate::json::{self, JsonValue};
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub struct Dials {
+    pub pacing: f64,
+    pub visual_energy: f64,
+    pub audio_polish: f64,
+    pub look: String,
+}
+
+impl Default for Dials {
+    fn default() -> Self {
+        Self {
+            pacing: 0.6,
+            visual_energy: 0.6,
+            audio_polish: 0.75,
+            look: "clean".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuInfo {
+    pub vaapi_device: String,
+    pub encoder: String,
+}
+
+impl Default for GpuInfo {
+    fn default() -> Self {
+        Self {
+            vaapi_device: String::new(),
+            encoder: "libx264".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Clip {
+    pub id: usize,
+    pub path: String,
+    pub name: String,
+    pub role: String,
+    pub duration: f64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub sync_of: i64,
+    pub sync_offset: f64,
+    pub rms_db: f64,
+    pub waveform: Vec<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BrollBeat {
+    pub id: usize,
+    pub clip_id: usize,
+    pub start: f64,
+    pub end: f64,
+    pub sharpness: f64,
+    pub thumb: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Word {
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
+    pub cut: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Line {
+    pub id: usize,
+    pub beat: String,
+    pub clip_id: usize,
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    pub keep: bool,
+    pub take_group: i64,
+    pub take_index: i64,
+    pub take_count: i64,
+    pub energy_db: f64,
+    pub wpm: f64,
+    pub delivery: String,
+    pub camera_clip_id: usize,
+    pub broll_beat_id: i64,
+    pub words: Vec<Word>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TimelineEntry {
+    pub id: usize,
+    pub line_id: usize,
+    pub source_clip_id: usize,
+    pub audio_clip_id: usize,
+    pub source_start: f64,
+    pub source_end: f64,
+    pub video_clip_id: usize,
+    pub video_start: f64,
+    pub video_end: f64,
+    pub kind: String,
+    pub lcut: f64,
+    pub zoom: f64,
+    pub timeline_start: f64,
+    pub timeline_end: f64,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DirectorNote {
+    pub id: usize,
+    pub kind: String,
+    pub line_id: i64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Project {
+    pub version: i64,
+    pub title: String,
+    pub prompt: String,
+    pub dials: Dials,
+    pub stt_backend: String,
+    pub music_path: String,
+    pub gpu: GpuInfo,
+    pub clips: Vec<Clip>,
+    pub broll_beats: Vec<BrollBeat>,
+    pub lines: Vec<Line>,
+    pub timeline: Vec<TimelineEntry>,
+    pub notes: Vec<DirectorNote>,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Self {
+            version: 2,
+            title: "Untitled Cut".to_string(),
+            prompt: String::new(),
+            dials: Dials::default(),
+            stt_backend: "auto".to_string(),
+            music_path: String::new(),
+            gpu: GpuInfo::default(),
+            clips: Vec::new(),
+            broll_beats: Vec::new(),
+            lines: Vec::new(),
+            timeline: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+}
+
+fn round3(v: f64) -> f64 {
+    if !v.is_finite() {
+        0.0
+    } else {
+        (v * 1000.0).round() / 1000.0
+    }
+}
+
+impl Project {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let data = fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+        let val = json::parse(&data)
+            .map_err(|e| format!("Failed to parse {}: {}", path.display(), e))?;
+        Self::from_json(&val)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create dir {}: {}", parent.display(), e))?;
+            }
+        }
+        let content = self.to_json().to_pretty_string();
+        fs::write(path, content)
+            .map_err(|e| format!("Failed to write {}: {}", path.display(), e))
+    }
+
+    pub fn clip_by_id(&self, id: usize) -> Option<&Clip> {
+        self.clips.iter().find(|c| c.id == id)
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let dials = JsonValue::Object(vec![
+            ("pacing".into(), JsonValue::Number(round3(self.dials.pacing))),
+            (
+                "visual_energy".into(),
+                JsonValue::Number(round3(self.dials.visual_energy)),
+            ),
+            (
+                "audio_polish".into(),
+                JsonValue::Number(round3(self.dials.audio_polish)),
+            ),
+            ("look".into(), JsonValue::String(self.dials.look.clone())),
+        ]);
+
+        let gpu = JsonValue::Object(vec![
+            (
+                "vaapi_device".into(),
+                JsonValue::String(self.gpu.vaapi_device.clone()),
+            ),
+            ("encoder".into(), JsonValue::String(self.gpu.encoder.clone())),
+        ]);
+
+        let clips = JsonValue::Array(
+            self.clips
+                .iter()
+                .map(|c| {
+                    JsonValue::Object(vec![
+                        ("id".into(), JsonValue::Number(c.id as f64)),
+                        ("path".into(), JsonValue::String(c.path.clone())),
+                        ("name".into(), JsonValue::String(c.name.clone())),
+                        ("role".into(), JsonValue::String(c.role.clone())),
+                        ("duration".into(), JsonValue::Number(round3(c.duration))),
+                        ("width".into(), JsonValue::Number(c.width as f64)),
+                        ("height".into(), JsonValue::Number(c.height as f64)),
+                        ("fps".into(), JsonValue::Number(round3(c.fps))),
+                        ("sync_of".into(), JsonValue::Number(c.sync_of as f64)),
+                        (
+                            "sync_offset".into(),
+                            JsonValue::Number(round3(c.sync_offset)),
+                        ),
+                        ("rms_db".into(), JsonValue::Number(round3(c.rms_db))),
+                        (
+                            "waveform".into(),
+                            JsonValue::Array(
+                                c.waveform
+                                    .iter()
+                                    .map(|&v| JsonValue::Number(round3(v)))
+                                    .collect(),
+                            ),
+                        ),
+                    ])
+                })
+                .collect(),
+        );
+
+        let broll_beats = JsonValue::Array(
+            self.broll_beats
+                .iter()
+                .map(|b| {
+                    JsonValue::Object(vec![
+                        ("id".into(), JsonValue::Number(b.id as f64)),
+                        ("clip_id".into(), JsonValue::Number(b.clip_id as f64)),
+                        ("start".into(), JsonValue::Number(round3(b.start))),
+                        ("end".into(), JsonValue::Number(round3(b.end))),
+                        ("sharpness".into(), JsonValue::Number(round3(b.sharpness))),
+                        ("thumb".into(), JsonValue::String(b.thumb.clone())),
+                    ])
+                })
+                .collect(),
+        );
+
+        let lines = JsonValue::Array(
+            self.lines
+                .iter()
+                .map(|l| {
+                    let words = JsonValue::Array(
+                        l.words
+                            .iter()
+                            .map(|w| {
+                                JsonValue::Object(vec![
+                                    ("text".into(), JsonValue::String(w.text.clone())),
+                                    ("start".into(), JsonValue::Number(round3(w.start))),
+                                    ("end".into(), JsonValue::Number(round3(w.end))),
+                                    ("cut".into(), JsonValue::Bool(w.cut)),
+                                ])
+                            })
+                            .collect(),
+                    );
+                    JsonValue::Object(vec![
+                        ("id".into(), JsonValue::Number(l.id as f64)),
+                        ("beat".into(), JsonValue::String(l.beat.clone())),
+                        ("clip_id".into(), JsonValue::Number(l.clip_id as f64)),
+                        ("start".into(), JsonValue::Number(round3(l.start))),
+                        ("end".into(), JsonValue::Number(round3(l.end))),
+                        ("text".into(), JsonValue::String(l.text.clone())),
+                        ("keep".into(), JsonValue::Bool(l.keep)),
+                        ("take_group".into(), JsonValue::Number(l.take_group as f64)),
+                        ("take_index".into(), JsonValue::Number(l.take_index as f64)),
+                        ("take_count".into(), JsonValue::Number(l.take_count as f64)),
+                        ("energy_db".into(), JsonValue::Number(round3(l.energy_db))),
+                        ("wpm".into(), JsonValue::Number(round3(l.wpm))),
+                        ("delivery".into(), JsonValue::String(l.delivery.clone())),
+                        (
+                            "camera_clip_id".into(),
+                            JsonValue::Number(l.camera_clip_id as f64),
+                        ),
+                        (
+                            "broll_beat_id".into(),
+                            JsonValue::Number(l.broll_beat_id as f64),
+                        ),
+                        ("words".into(), words),
+                    ])
+                })
+                .collect(),
+        );
+
+        let timeline = JsonValue::Array(
+            self.timeline
+                .iter()
+                .map(|t| {
+                    JsonValue::Object(vec![
+                        ("id".into(), JsonValue::Number(t.id as f64)),
+                        ("line_id".into(), JsonValue::Number(t.line_id as f64)),
+                        (
+                            "source_clip_id".into(),
+                            JsonValue::Number(t.source_clip_id as f64),
+                        ),
+                        (
+                            "audio_clip_id".into(),
+                            JsonValue::Number(t.audio_clip_id as f64),
+                        ),
+                        (
+                            "source_start".into(),
+                            JsonValue::Number(round3(t.source_start)),
+                        ),
+                        ("source_end".into(), JsonValue::Number(round3(t.source_end))),
+                        (
+                            "video_clip_id".into(),
+                            JsonValue::Number(t.video_clip_id as f64),
+                        ),
+                        (
+                            "video_start".into(),
+                            JsonValue::Number(round3(t.video_start)),
+                        ),
+                        ("video_end".into(), JsonValue::Number(round3(t.video_end))),
+                        ("kind".into(), JsonValue::String(t.kind.clone())),
+                        ("lcut".into(), JsonValue::Number(round3(t.lcut))),
+                        ("zoom".into(), JsonValue::Number(round3(t.zoom))),
+                        (
+                            "timeline_start".into(),
+                            JsonValue::Number(round3(t.timeline_start)),
+                        ),
+                        (
+                            "timeline_end".into(),
+                            JsonValue::Number(round3(t.timeline_end)),
+                        ),
+                        ("label".into(), JsonValue::String(t.label.clone())),
+                    ])
+                })
+                .collect(),
+        );
+
+        let notes = JsonValue::Array(
+            self.notes
+                .iter()
+                .map(|n| {
+                    JsonValue::Object(vec![
+                        ("id".into(), JsonValue::Number(n.id as f64)),
+                        ("kind".into(), JsonValue::String(n.kind.clone())),
+                        ("line_id".into(), JsonValue::Number(n.line_id as f64)),
+                        ("text".into(), JsonValue::String(n.text.clone())),
+                    ])
+                })
+                .collect(),
+        );
+
+        JsonValue::Object(vec![
+            ("version".into(), JsonValue::Number(self.version as f64)),
+            ("title".into(), JsonValue::String(self.title.clone())),
+            ("prompt".into(), JsonValue::String(self.prompt.clone())),
+            ("dials".into(), dials),
+            (
+                "stt_backend".into(),
+                JsonValue::String(self.stt_backend.clone()),
+            ),
+            (
+                "music_path".into(),
+                JsonValue::String(self.music_path.clone()),
+            ),
+            ("gpu".into(), gpu),
+            ("clips".into(), clips),
+            ("broll_beats".into(), broll_beats),
+            ("lines".into(), lines),
+            ("timeline".into(), timeline),
+            ("notes".into(), notes),
+        ])
+    }
+
+    pub fn from_json(val: &JsonValue) -> Result<Self, String> {
+        let mut p = Project::default();
+        p.version = val.get_i64("version").unwrap_or(2);
+        p.title = val
+            .get_str("title")
+            .unwrap_or("Untitled Cut")
+            .to_string();
+        p.prompt = val.get_str("prompt").unwrap_or("").to_string();
+        p.stt_backend = val.get_str("stt_backend").unwrap_or("auto").to_string();
+        p.music_path = val.get_str("music_path").unwrap_or("").to_string();
+
+        if let Some(d) = val.get("dials") {
+            p.dials = Dials {
+                pacing: d.get_f64("pacing").unwrap_or(0.6).clamp(0.0, 1.0),
+                visual_energy: d.get_f64("visual_energy").unwrap_or(0.6).clamp(0.0, 1.0),
+                audio_polish: d.get_f64("audio_polish").unwrap_or(0.75).clamp(0.0, 1.0),
+                look: d.get_str("look").unwrap_or("clean").to_string(),
+            };
+        }
+
+        if let Some(g) = val.get("gpu") {
+            p.gpu = GpuInfo {
+                vaapi_device: g.get_str("vaapi_device").unwrap_or("").to_string(),
+                encoder: g.get_str("encoder").unwrap_or("libx264").to_string(),
+            };
+        }
+
+        if let Some(arr) = val.get_array("clips") {
+            for (idx, item) in arr.iter().enumerate() {
+                let waveform = item
+                    .get_array("waveform")
+                    .map(|w| w.iter().filter_map(|v| v.as_f64()).collect())
+                    .unwrap_or_default();
+                p.clips.push(Clip {
+                    id: item.get_usize("id").unwrap_or(idx),
+                    path: item.get_str("path").unwrap_or("").to_string(),
+                    name: item.get_str("name").unwrap_or("").to_string(),
+                    role: item.get_str("role").unwrap_or("main").to_string(),
+                    duration: item.get_f64("duration").unwrap_or(0.0),
+                    width: item.get_usize("width").unwrap_or(1920) as u32,
+                    height: item.get_usize("height").unwrap_or(1080) as u32,
+                    fps: item.get_f64("fps").unwrap_or(30.0),
+                    sync_of: item.get_i64("sync_of").unwrap_or(-1),
+                    sync_offset: item.get_f64("sync_offset").unwrap_or(0.0),
+                    rms_db: item.get_f64("rms_db").unwrap_or(-20.0),
+                    waveform,
+                });
+            }
+        }
+
+        if let Some(arr) = val.get_array("broll_beats") {
+            for (idx, item) in arr.iter().enumerate() {
+                p.broll_beats.push(BrollBeat {
+                    id: item.get_usize("id").unwrap_or(idx),
+                    clip_id: item.get_usize("clip_id").unwrap_or(0),
+                    start: item.get_f64("start").unwrap_or(0.0),
+                    end: item.get_f64("end").unwrap_or(0.0),
+                    sharpness: item.get_f64("sharpness").unwrap_or(0.0),
+                    thumb: item.get_str("thumb").unwrap_or("").to_string(),
+                });
+            }
+        }
+
+        if let Some(arr) = val.get_array("lines") {
+            for (idx, item) in arr.iter().enumerate() {
+                let words = item
+                    .get_array("words")
+                    .map(|wa| {
+                        wa.iter()
+                            .map(|w| Word {
+                                text: w.get_str("text").unwrap_or("").to_string(),
+                                start: w.get_f64("start").unwrap_or(0.0),
+                                end: w.get_f64("end").unwrap_or(0.0),
+                                cut: w.get_bool("cut").unwrap_or(false),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let clip_id = item.get_usize("clip_id").unwrap_or(0);
+                p.lines.push(Line {
+                    id: item.get_usize("id").unwrap_or(idx),
+                    beat: item.get_str("beat").unwrap_or("").to_string(),
+                    clip_id,
+                    start: item.get_f64("start").unwrap_or(0.0),
+                    end: item.get_f64("end").unwrap_or(0.0),
+                    text: item.get_str("text").unwrap_or("").to_string(),
+                    keep: item.get_bool("keep").unwrap_or(true),
+                    take_group: item.get_i64("take_group").unwrap_or(0),
+                    take_index: item.get_i64("take_index").unwrap_or(1),
+                    take_count: item.get_i64("take_count").unwrap_or(1),
+                    energy_db: item.get_f64("energy_db").unwrap_or(-20.0),
+                    wpm: item.get_f64("wpm").unwrap_or(140.0),
+                    delivery: item.get_str("delivery").unwrap_or("").to_string(),
+                    camera_clip_id: item.get_usize("camera_clip_id").unwrap_or(clip_id),
+                    broll_beat_id: item.get_i64("broll_beat_id").unwrap_or(-1),
+                    words,
+                });
+            }
+        }
+
+        if let Some(arr) = val.get_array("timeline") {
+            for (idx, item) in arr.iter().enumerate() {
+                let source_clip_id = item.get_usize("source_clip_id").unwrap_or(0);
+                let source_start = item.get_f64("source_start").unwrap_or(0.0);
+                let source_end = item.get_f64("source_end").unwrap_or(0.0);
+                p.timeline.push(TimelineEntry {
+                    id: item.get_usize("id").unwrap_or(idx),
+                    line_id: item.get_usize("line_id").unwrap_or(0),
+                    source_clip_id,
+                    audio_clip_id: item.get_usize("audio_clip_id").unwrap_or(source_clip_id),
+                    source_start,
+                    source_end,
+                    video_clip_id: item.get_usize("video_clip_id").unwrap_or(source_clip_id),
+                    video_start: item.get_f64("video_start").unwrap_or(source_start),
+                    video_end: item.get_f64("video_end").unwrap_or(source_end),
+                    kind: item.get_str("kind").unwrap_or("main").to_string(),
+                    lcut: item.get_f64("lcut").unwrap_or(0.0),
+                    zoom: item.get_f64("zoom").unwrap_or(1.0),
+                    timeline_start: item.get_f64("timeline_start").unwrap_or(0.0),
+                    timeline_end: item.get_f64("timeline_end").unwrap_or(0.0),
+                    label: item.get_str("label").unwrap_or("").to_string(),
+                });
+            }
+        }
+
+        if let Some(arr) = val.get_array("notes") {
+            for (idx, item) in arr.iter().enumerate() {
+                p.notes.push(DirectorNote {
+                    id: item.get_usize("id").unwrap_or(idx),
+                    kind: item.get_str("kind").unwrap_or("note").to_string(),
+                    line_id: item.get_i64("line_id").unwrap_or(-1),
+                    text: item.get_str("text").unwrap_or("").to_string(),
+                });
+            }
+        }
+
+        Ok(p)
+    }
+}
+
+/// Build an mpv `edl://` URI for zero-render hardware-accelerated playback.
+/// Uses length-prefixed `%len%path` syntax so commas, spaces, and semicolons in paths are safe.
+/// Returns `(edl_uri, has_separate_audio_stream)`.
+pub fn build_mpv_edl(project: &Project) -> (String, bool) {
+    if project.timeline.is_empty() {
+        return ("edl://".to_string(), false);
+    }
+
+    let split_streams = project.timeline.iter().any(|t| {
+        t.video_clip_id != t.audio_clip_id || (t.video_start - t.source_start).abs() > 0.02
+    });
+
+    let mut video_parts = Vec::with_capacity(project.timeline.len());
+    let mut audio_parts = Vec::with_capacity(project.timeline.len());
+
+    for seg in &project.timeline {
+        let dur = (seg.source_end - seg.source_start).max(0.05);
+        if let Some(vclip) = project.clip_by_id(seg.video_clip_id) {
+            let vdur = (seg.video_end - seg.video_start).max(0.05).min(dur);
+            video_parts.push(format!(
+                "%{}%{},{:.3},{:.3}",
+                vclip.path.len(),
+                vclip.path,
+                seg.video_start.max(0.0),
+                vdur
+            ));
+        }
+        if split_streams {
+            if let Some(aclip) = project.clip_by_id(seg.audio_clip_id) {
+                audio_parts.push(format!(
+                    "%{}%{},{:.3},{:.3}",
+                    aclip.path.len(),
+                    aclip.path,
+                    seg.source_start.max(0.0),
+                    dur
+                ));
+            }
+        }
+    }
+
+    if split_streams && !audio_parts.is_empty() {
+        let uri = format!(
+            "edl://{};!new_stream;{}",
+            video_parts.join(";"),
+            audio_parts.join(";")
+        );
+        (uri, true)
+    } else {
+        (format!("edl://{}", video_parts.join(";")), false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mpv_edl_single_and_split_streams() {
+        let mut p = Project::default();
+        p.clips.push(Clip {
+            id: 0,
+            path: "/tmp/cam a.mp4".into(),
+            name: "cam a.mp4".into(),
+            role: "main".into(),
+            duration: 20.0,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            sync_of: -1,
+            sync_offset: 0.0,
+            rms_db: -18.0,
+            waveform: vec![0.1, 0.5],
+        });
+        p.clips.push(Clip {
+            id: 1,
+            path: "/tmp/cam_b.mp4".into(),
+            name: "cam_b.mp4".into(),
+            role: "angle".into(),
+            duration: 20.0,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            sync_of: 0,
+            sync_offset: 1.5,
+            rms_db: -19.0,
+            waveform: vec![0.2, 0.6],
+        });
+        p.timeline.push(TimelineEntry {
+            id: 0,
+            line_id: 0,
+            source_clip_id: 0,
+            audio_clip_id: 0,
+            source_start: 1.0,
+            source_end: 4.0,
+            video_clip_id: 0,
+            video_start: 1.0,
+            video_end: 4.0,
+            kind: "main".into(),
+            lcut: 0.0,
+            zoom: 1.0,
+            timeline_start: 0.0,
+            timeline_end: 3.0,
+            label: "Line 1".into(),
+        });
+
+        let (uri1, split1) = build_mpv_edl(&p);
+        assert!(!split1);
+        assert_eq!(uri1, "edl://%14%/tmp/cam a.mp4,1.000,3.000");
+
+        // Add an angle cut using Cam B video with Cam A audio
+        p.timeline.push(TimelineEntry {
+            id: 1,
+            line_id: 1,
+            source_clip_id: 0,
+            audio_clip_id: 0,
+            source_start: 5.0,
+            source_end: 9.0,
+            video_clip_id: 1,
+            video_start: 6.5,
+            video_end: 10.5,
+            kind: "angle".into(),
+            lcut: 0.35,
+            zoom: 1.0,
+            timeline_start: 3.0,
+            timeline_end: 7.0,
+            label: "Line 2".into(),
+        });
+
+        let (uri2, split2) = build_mpv_edl(&p);
+        assert!(split2);
+        assert!(uri2.contains(";!new_stream;"));
+        assert!(uri2.contains("%14%/tmp/cam_b.mp4,6.500,4.000"));
+        assert!(uri2.contains("%14%/tmp/cam a.mp4,5.000,4.000"));
+    }
+
+    #[test]
+    fn project_json_round_trip() {
+        let mut p = Project::default();
+        p.title = "Demo Cut".into();
+        p.prompt = "Crisp update".into();
+        p.gpu = GpuInfo {
+            vaapi_device: "/dev/dri/renderD128".into(),
+            encoder: "h264_vaapi".into(),
+        };
+        let encoded = p.to_json().to_pretty_string();
+        let parsed = json::parse(&encoded).unwrap();
+        let p2 = Project::from_json(&parsed).unwrap();
+        assert_eq!(p2.version, 2);
+        assert_eq!(p2.title, "Demo Cut");
+        assert_eq!(p2.gpu.encoder, "h264_vaapi");
+    }
+}

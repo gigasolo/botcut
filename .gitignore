@@ -1,4 +1,6 @@
 /build/
+/v2/app/build/
+/v2/engine/target/
 /local-shots/
 /pkg/
 /pkgbuild/pkg/

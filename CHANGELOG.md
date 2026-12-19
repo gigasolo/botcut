@@ -2,6 +2,11 @@
 
 User-facing changes in this fork. Dates are the days the work landed on `master`.
 
+## 2026-12-18 · Phase 11 · Voice and captions
+
+- Added optional speech noise reduction before music ducking and a loudness and peak check on the encoded MP4.
+- Added Classic, Bold and Words captions. Keep readable phrase subtitles and use measured timing for individual words. Skip automatic in-line filler cuts on estimated or pinned lines.
+
 ## 2026-12-18 · Phase 9.5 · Clean joins
 
 - New cuts default to Clean. Choose Dissolve for a 150 ms blend from the last retained frame, or Via black for deliberate fades. Existing legacy fades stay available in saved versions.

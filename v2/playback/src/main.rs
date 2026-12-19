@@ -63,6 +63,7 @@ enum Prompt {
 enum Intent {
     Close,
     Advanced,
+    FinishOptions,
     Custom,
     Confirm,
     Back,
@@ -108,6 +109,7 @@ struct Studio {
     inputs: Vec<FocusHandle>,
     custom: bool,
     advanced: bool,
+    finishing: bool,
     confirm: Option<workflow::Confirm>,
     returning: bool,
     route: Option<mpsc::Receiver<String>>,
@@ -166,6 +168,7 @@ impl Studio {
             inputs: vec![],
             custom: false,
             advanced: false,
+            finishing: false,
             confirm: None,
             returning: false,
             route: None,
@@ -258,6 +261,11 @@ impl Studio {
                 self.job_failed(&job, e)
             } else {
                 let r = self.prepare_saved(job.request.clone());
+                if r.is_ok()
+                    && let Some(ref audit) = job.audit
+                {
+                    self.message.push_str(&format!(" · {audit}"));
+                }
                 self.report(r)
             }
             cx.notify()

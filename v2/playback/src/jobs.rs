@@ -121,6 +121,7 @@ impl Request {
             progress: None,
             commit: false,
             receipt: None,
+            audit: None,
             units: "",
             cancel: false,
             finished: false,
@@ -142,6 +143,7 @@ pub struct Job {
     pub progress: Option<(u64, u64)>,
     pub commit: bool,
     receipt: Option<String>,
+    pub audit: Option<String>,
     pub units: &'static str,
     pub cancel: bool,
     finished: bool,
@@ -184,6 +186,10 @@ impl Job {
                 .filter(|n| *n > 0)
                 .map(|n| (e["done"].as_u64().unwrap_or(0), n));
             self.units = match e["phase"].as_str() {
+                Some("audio_report") => {
+                    self.audit = Some(self.stage.clone());
+                    ""
+                }
                 Some("render" | "analysis") => "frames",
                 Some("joins") => "joins",
                 Some("scan") => "samples",

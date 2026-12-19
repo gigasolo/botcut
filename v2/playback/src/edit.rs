@@ -59,6 +59,11 @@ fn difference(old: &Value, new: &Value) -> String {
         {
             return format!("Screen effects changed · Same length as V{v}");
         }
+        if brief(old)["voice"] != brief(new)["voice"]
+            || brief(old)["caption-style"] != brief(new)["caption-style"]
+        {
+            return format!("Audio or caption settings changed · Same footage as V{v}");
+        }
         if old["story"]["cues"] == new["story"]["cues"] {
             return format!("Same footage as V{v}");
         }
@@ -185,6 +190,7 @@ impl Studio {
                 .unwrap_or_else(|| brief(&p));
             self.reset_fields();
             self.advanced = false;
+            self.finishing = false;
             self.custom = !matches!(self.draft["limit"].as_u64(), Some(15 | 30 | 60 | 90));
         }
         self.reopen = false;
@@ -524,7 +530,14 @@ impl Studio {
             _ if self.busy() => return Ok(()),
             A::Confirm | A::Back | A::LocalOnly => {}
             A::Custom => self.custom = true,
-            A::Advanced => self.advanced = !self.advanced,
+            A::Advanced => {
+                self.advanced = !self.advanced;
+                self.finishing = false;
+            }
+            A::FinishOptions => {
+                self.finishing = !self.finishing;
+                self.advanced = false;
+            }
             A::Reopen => return self.open(vec![self.file.clone()]),
             A::Reimport => self.prompt(Prompt::Open),
             A::ChangeWorker => {
@@ -640,6 +653,16 @@ impl Studio {
                             options.join(",")
                         },
                     ]);
+                }
+                for k in ["voice", "caption-style"] {
+                    if base[k] != self.draft[k] {
+                        r.args
+                            .extend([format!("--{k}"), txt(&self.draft[k]).into()]);
+                        base[k] = self.draft[k].clone();
+                        changed = true;
+                    }
+                }
+                if changed {
                     if base == self.draft {
                         r.args.push("--picture-only".into());
                         return self.start(r);

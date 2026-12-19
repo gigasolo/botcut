@@ -112,3 +112,9 @@ BOTCUT_TEST_PROJECT="$PWD/demo.edl.json" cargo test --manifest-path v2/playback/
 ~~~
 
 Media tests use generated clips and a loopback server. The ignored workflow test works on a temporary copy. Use a demo with timed speech. The seek test measures at least 20 seeks with a silent sink. BOTCUT_CHECK_RUN measures the full timeline against the audio clock. The five-second smoke test opens a window and prints frame receipt.
+
+### Audio and captions
+
+Edit brief → Audio & captions → Speech applies gentle noise reduction to dialogue before ducking music. The default Standard mix retains the original audio processing. Both target −16 LUFS and −1.5 dBTP. The final MP4 is measured again and the status shows peak and loudness or a warning. Intentionally silent exports remain valid.
+
+Use `direct demo.edl.json --picture-only --voice speech --caption-style words` for a new version without reselection. Voice accepts `original` or `speech`. Caption styles are `classic`, `bold` and `words`. With Words, preview and burned captions use `story.word_cues`. Lines without measured word timing use phrases, including legacy projects. SRT always uses phrase cues. Use `--captions` when exporting to burn them in.

@@ -31,6 +31,7 @@ pub fn master_audio(
     mastered_wav: &Path,
     audio_polish: f64,
 ) -> Result<(), String> {
+    crate::events::stage("Leveling speech");
     let polish = audio_polish.clamp(0.0, 1.0);
     let pre_chain = if polish > 0.05 {
         let ratio = 1.5 + 2.0 * polish;
@@ -121,13 +122,20 @@ fn build_segment_ass(
     width: u32,
     height: u32,
 ) -> Option<String> {
-    let font_size = ((height as f64) * 0.048).round() as u32;
+    let bold = matches!(project.story.caption_style.as_str(), "bold" | "words");
+    let (color, border) = if bold { ("00D5FF", 3) } else { ("FFFFFF", 1) };
+    let font_size = ((height as f64) * if bold { 0.059 } else { 0.048 }).round() as u32;
     let margin_v = ((height as f64) * 0.075).round() as u32;
     let span_dur = (span_t_end - span_t_start).max(0.05);
 
     let mut events = String::new();
 
-    for cue in &project.story.cues {
+    let cues = if project.story.caption_style == "words" {
+        &project.story.word_cues
+    } else {
+        &project.story.cues
+    };
+    for cue in cues {
         if cue.start >= span_t_end || cue.end <= span_t_start {
             continue;
         }
@@ -148,9 +156,9 @@ fn build_segment_ass(
     }
 
     Some(format!(
-        "[Script Info]\nScriptType: v4.00+\nPlayResX: {}\nPlayResY: {}\nWrapStyle: 2\n\n\
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: {}\nPlayResY: {}\nWrapStyle: 0\n\n\
          [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
-         Style: Default,DejaVu Sans,{},&H00FFFFFF,&H0000FFFF,&H00101010,&H80000000,1,0,0,0,100,100,0,0,1,3,1,2,40,40,{},1\n\n\
+         Style: Default,DejaVu Sans,{},&H00{color},&H0000FFFF,&H00101010,&H80000000,1,0,0,0,100,100,0,0,{border},3,1,2,40,40,{},1\n\n\
          [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n{}",
         width, height, font_size, margin_v, events
     ))
@@ -756,6 +764,10 @@ pub fn export_project(
         return Err(format!("Export verification failed. Expected {expected:.3}s, got {:.3}s video and {:.3}s audio.",probe.duration,probe.audio_duration.unwrap_or_default()));
     }
     crate::storage::check_sources(&mut project.clone())?;
+    crate::events::stage("Measuring encoded audio");
+    let audit = audio_report(staged.path())?;
+    eprintln!("[export] {audit}");
+    crate::events::emit("audio_report", &audit, 0, 0);
     staged.as_file().sync_all().map_err(|e| e.to_string())?;
     crate::storage::check_sources(&mut project.clone())?;
     crate::events::publish("Saving MP4")?;
@@ -783,11 +795,60 @@ pub fn export_project(
                 i + 1,
                 stamp(c.start),
                 stamp(c.end),
-                c.text
+                c.text.replace(['\\', '{', '}', '\r', '\n', '<', '>'], " ")
             ));
         }
         crate::storage::publish(&srt, captions.as_bytes(), replace)
             .map_err(|e| format!("MP4 saved. Subtitle save failed. {e}"))?;
     }
     Ok(())
+}
+
+fn audio_report(path: &Path) -> Result<String, String> {
+    let out = Command::new("ffmpeg")
+        .args(["-nostdin", "-hide_banner", "-nostats", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            "0:a:0",
+            "-af",
+            "loudnorm=I=-16:TP=-1.5:print_format=json",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stderr);
+    let err = "Could not verify encoded audio";
+    if !out.status.success() {
+        return Err(err.into());
+    }
+    let stats: serde_json::Value = serde_json::from_str(
+        text.get(text.rfind('{').ok_or(err)?..=text.rfind('}').ok_or(err)?)
+            .ok_or(err)?,
+    )
+    .map_err(|_| err)?;
+    let metric = |k: &str| {
+        stats[k]
+            .as_str()
+            .ok_or(err)?
+            .parse::<f64>()
+            .map_err(|_| err)
+    };
+    let (level, peak) = (metric("input_i")?, metric("input_tp")?);
+    Ok(if peak == f64::NEG_INFINITY {
+        "Silent audio · Check source".into()
+    } else if !level.is_finite() {
+        "Too short or quiet to measure".into()
+    } else {
+        format!(
+            "{}{level:.1} LUFS · {peak:.1} dBTP",
+            if peak > -0.5 || (level + 16.).abs() > 2. {
+                "Check audio · "
+            } else {
+                ""
+            }
+        )
+    })
 }

@@ -23,6 +23,11 @@ pub struct Cue {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Story {
+    pub speech: bool,
+    pub caption_style: String,
+    pub aligned: Vec<usize>,
+    pub estimated: Vec<usize>,
+    pub word_cues: Vec<Cue>,
     pub screen: crate::screen::Screen,
     pub mode: String,
     pub brief: String,
@@ -899,6 +904,7 @@ pub fn replace_shot(
 
 pub fn compile(p: &mut Project) -> Result<(), String> {
     let mut cues = Vec::new();
+    let mut word_cues = Vec::new();
     for seg in &mut p.timeline {
         let mut text = Vec::new();
         for l in p
@@ -912,6 +918,8 @@ pub fn compile(p: &mut Project) -> Result<(), String> {
             {
                 continue;
             }
+            let phrase_start = cues.len();
+            let measured = p.story.aligned.contains(&l.id);
             let mut words = Vec::new();
             let mut start = 0.;
             let mut end = 0.;
@@ -922,6 +930,14 @@ pub fn compile(p: &mut Project) -> Result<(), String> {
             {
                 if words.is_empty() {
                     start = w.start.max(seg.source_start);
+                }
+                if measured && p.story.caption_style == "words" {
+                    word_cues.push(Cue {
+                        start: seg.timeline_start + w.start.max(seg.source_start)
+                            - seg.source_start,
+                        end: seg.timeline_start + w.end.min(seg.source_end) - seg.source_start,
+                        text: w.text.clone(),
+                    });
                 }
                 words.push(w.text.as_str());
                 text.push(w.text.as_str());
@@ -946,6 +962,9 @@ pub fn compile(p: &mut Project) -> Result<(), String> {
                     end: seg.timeline_start + end - seg.source_start,
                     text: words.join(" "),
                 });
+            }
+            if !measured && p.story.caption_style == "words" {
+                word_cues.extend_from_slice(&cues[phrase_start..]);
             }
         }
         if !text.is_empty() {
@@ -987,6 +1006,7 @@ pub fn compile(p: &mut Project) -> Result<(), String> {
             cue.end = cue.end.max(cue.start + 1.1).min(stop);
         }
     }
+    p.story.word_cues = word_cues;
     p.story.cues = cues;
     Ok(())
 }
@@ -1029,6 +1049,7 @@ pub fn finish(p: &mut Project, cache: &Path) -> Result<(), String> {
     p.story.poster.clear();
     if p.timeline.is_empty() {
         p.story.cues.clear();
+        p.story.word_cues.clear();
         return Ok(());
     }
     p.story.rationale.clear();
@@ -1207,7 +1228,16 @@ pub fn finish(p: &mut Project, cache: &Path) -> Result<(), String> {
     }
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
-    digest.update(b"mix-2");
+    if p.story.caption_style == "words"
+        && p.lines
+            .iter()
+            .any(|l| l.keep && !p.story.aligned.contains(&l.id))
+    {
+        p.story
+            .warnings
+            .push("Using phrases where word timestamps are unavailable.".into());
+    }
+    digest.update(if p.story.speech { b"voice" } else { b"mix-2" });
     digest.update(p.dials.audio_polish.to_le_bytes());
     digest.update(p.story.music_source.as_bytes());
     for s in &p.timeline {

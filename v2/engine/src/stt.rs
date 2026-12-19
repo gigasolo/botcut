@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct TranscriptSegment {
+    pub measured: bool,
     pub start: f64,
     pub end: f64,
     pub text: String,
@@ -35,6 +36,7 @@ pub fn align_text_to_speech(text: &str, speech_segments: &[(f64, f64)]) -> Vec<T
             })
             .collect();
         return vec![TranscriptSegment {
+            measured: false,
             start: 0.0,
             end: dur,
             text: raw_words.join(" "),
@@ -81,6 +83,7 @@ pub fn align_text_to_speech(text: &str, speech_segments: &[(f64, f64)]) -> Vec<T
             .collect();
 
         out.push(TranscriptSegment {
+            measured: false,
             start: s,
             end: e,
             text: chunk.join(" "),
@@ -110,6 +113,7 @@ pub fn vad_fallback_segments(speech_segments: &[(f64, f64)]) -> Vec<TranscriptSe
                 })
                 .collect();
             TranscriptSegment {
+                measured: false,
                 start: s,
                 end: e,
                 text: label,
@@ -139,6 +143,7 @@ fn group_words_into_segments(words: Vec<Word>) -> Vec<TranscriptSegment> {
                     .collect::<Vec<_>>()
                     .join(" ");
                 out.push(TranscriptSegment {
+                    measured: true,
                     start: s,
                     end: e,
                     text,
@@ -158,6 +163,7 @@ fn group_words_into_segments(words: Vec<Word>) -> Vec<TranscriptSegment> {
             .collect::<Vec<_>>()
             .join(" ");
         out.push(TranscriptSegment {
+            measured: true,
             start: s,
             end: e,
             text,
@@ -200,7 +206,16 @@ pub fn parse_whisper_json(
                 })
                 .collect();
             if !words.is_empty() {
-                return Some(group_words_into_segments(words));
+                let mut groups = group_words_into_segments(words);
+                if w_arr
+                    .iter()
+                    .any(|w| w.get_f64("start").is_none() || w.get_f64("end").is_none())
+                {
+                    for g in &mut groups {
+                        g.measured = false;
+                    }
+                }
+                return Some(groups);
             }
         }
     }
@@ -266,6 +281,14 @@ pub fn parse_whisper_json(
                     .collect()
             };
 
+            let measured = !words.is_empty()
+                && seg
+                    .get_array("words")
+                    .or_else(|| val.get_array("words"))
+                    .is_some_and(|ws| {
+                        ws.iter()
+                            .all(|w| w.get_f64("start").is_some() && w.get_f64("end").is_some())
+                    });
             if words.is_empty() {
                 let toks: Vec<&str> = text.split_whitespace().collect();
                 let step = (e - s).max(0.1) / toks.len().max(1) as f64;
@@ -283,6 +306,7 @@ pub fn parse_whisper_json(
             }
 
             out.push(TranscriptSegment {
+                measured,
                 start: s,
                 end: e,
                 text,

@@ -53,7 +53,7 @@ fn difference(old: &Value, new: &Value) -> String {
             .collect::<Vec<_>>()
     };
     if ranges(old) == ranges(new) {
-        if ["redact", "fade"]
+        if ["redact", "black", "dissolve", "fade"]
             .iter()
             .any(|&k| (old["story"]["screen"][k] == true) != (new["story"]["screen"][k] == true))
         {
@@ -586,6 +586,11 @@ impl Studio {
                 }
             }
             A::Prompt(k) => self.prompt(k),
+            A::Select("transition", choice) => {
+                for key in ["fade", "black", "dissolve"] {
+                    self.draft[key] = json!(if choice == key { "on" } else { "off" })
+                }
+            }
             A::Select(k, o) => {
                 if k == "redact" && o == "on" {
                     self.draft["frame"] = json!("off")
@@ -619,7 +624,7 @@ impl Studio {
                 let mut base = brief(&self.p);
                 let mut options = vec![];
                 let mut changed = false;
-                for key in ["frame", "waits", "fade", "redact"] {
+                for key in ["frame", "waits", "black", "dissolve", "fade", "redact"] {
                     if self.draft[key] == "on" {
                         options.push(key)
                     }

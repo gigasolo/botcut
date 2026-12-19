@@ -60,7 +60,7 @@ These controls start off. Changing only screen settings creates a version from t
 
 - **Auto frame** holds a 1.18× crop around consistent localized motion or a supplied pointer track. It skips pins, cover shots and uncertain targets. It smooths the focus position across samples. The recorded cursor itself stays untouched.
 - **Trim waits** shortens long, quiet gaps between words in the same line when the recording also stays still. It keeps speech and picture together. Pins, untimed lines, Superwhisper estimates and silent footage are excluded. Existing pause editing still applies between lines.
-- **Fade in** uses a 120 ms fade from black at joins into shots lasting at least a second. Masking and framing precede the fade. Caption timing and audio stay fixed.
+- Clean cuts are the default. `screen.dissolve` blends a retained, masked and framed outgoing still from `screen.holds` into the incoming shot for 150 ms when both shots are at least that long. `screen.black` fades both ends of shots of at least 500 ms. Legacy **Fade in** uses a 120 ms fade from black at joins into shots lasting at least a second. Masking and framing precede the fade. Caption timing and audio stay fixed.
 - **Mask private text** runs local Tesseract on roughly one frame every two seconds, up to 30 per shot. It covers likely email addresses, long numbers and some secret labels with opaque boxes for the whole shot. It uses full frames and hides the cut’s thumbnails. Check every shot before confirming review in Export. Sampling can miss moving or brief text. Audio, captions, SRT, previous cuts, original recordings and local source caches can all contain private information. Share only reviewed deliverables.
 
 ## Commands
@@ -76,7 +76,7 @@ engine=v2/engine/target/release/botcut-engine
 "$engine" export demo.edl.json --captions --out demo.mp4
 ```
 
-For alternatives, use `direct demo.edl.json --new-cut --strategy all` on a demo or update project. The other strategies are `balanced`, `action` and `benefit`. Add `--review-timing` for the hosted check. To keep the selected lines, use `direct demo.edl.json --picture-only --screen frame,waits,fade`. This creates a new version. Supply `--pointer-track samples.json` for the first main source as an array of increasing `[seconds, x, y]` triples with normalized coordinates. Use `--screen redact` for text masking or `--screen off` to clear effects. Masked exports require `--reviewed-masks` after manual review. Use the studio for masked playback.
+For alternatives, use `direct demo.edl.json --new-cut --strategy all` on a demo or update project. The other strategies are `balanced`, `action` and `benefit`. Add `--review-timing` for the hosted check. To keep the selected lines, use `direct demo.edl.json --picture-only --screen frame,waits,dissolve`. This creates a new version. Supply `--pointer-track samples.json` for the first main source as an array of increasing `[seconds, x, y]` triples with normalized coordinates. Use `--screen redact` for text masking or `--screen off` to clear effects. Masked exports require `--reviewed-masks` after manual review. Use the studio for masked playback.
 
 Use `--stt superwhisper` on ingest and `--ranker local|auto|huey|duey` on ingest or a new cut. CLI direct without `--new-cut` or `--picture-only` edits the current version. `--switch-cut` takes a one-based version number.
 

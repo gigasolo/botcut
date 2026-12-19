@@ -160,6 +160,8 @@ fn build_segment_ass(
 struct VideoRenderJob {
     masks: Vec<[u32; 4]>,
     fade: bool,
+    black: bool,
+    hold: Option<String>,
     index: usize,
     src_path: PathBuf,
     video_start: f64,
@@ -257,10 +259,15 @@ fn build_video_jobs(
             vec![]
         };
         let fade = project.story.screen.fade && idx > 0 && v_dur >= 1.;
+        let black = project.story.screen.black && v_dur >= 0.5;
+        let hold = crate::joins::name(project, idx)?;
+        if hold.as_ref() != project.story.screen.holds.get(&seg.id) {
+            return Err("Rebuild this dissolve before exporting.".into());
+        }
         use sha2::{Digest, Sha256};
         let seg_hash = format!(
             "{:x}",
-            Sha256::digest(format!("screen-v1|{key}|{masks:?}|{fade}").as_bytes())
+            Sha256::digest(format!("screen-v4|{key}|{masks:?}|{fade}|{black}|{hold:?}").as_bytes())
         );
         let out_seg = render_dir.join(format!("span_{}.mp4", seg_hash));
 
@@ -278,6 +285,8 @@ fn build_video_jobs(
         jobs.push(VideoRenderJob {
             masks,
             fade,
+            black,
+            hold,
             index: idx,
             src_path: PathBuf::from(&vclip.path),
             video_start: v_start,
@@ -341,31 +350,27 @@ fn render_video_segment(
     }
 
     let mut vf_parts = vec!["setpts=PTS-STARTPTS".to_string()];
-    for &[x, y, r, b] in &job.masks {
-        vf_parts.push(format!(
-            "drawbox=x=iw*{x}/10000:y=ih*{y}/10000:w=iw*{}/10000:h=ih*{}/10000:color=black:t=fill",
-            r - x,
-            b - y
-        ));
-    }
-    // Eye-locked zoom crop: keeps (eye_x, eye_y) anchored at the exact same screen coordinate
-    if job.zoom > 1.001 {
-        let ex = job.eye_x.clamp(0.15, 0.85);
-        let ey = job.eye_y.clamp(0.15, 0.70);
-        let inv = 1.0 - (1.0 / job.zoom);
-        vf_parts.push(format!(
-            "crop=iw/{:.4}:ih/{:.4}:iw*{:.5}:ih*{:.5}",
-            job.zoom,
-            job.zoom,
-            inv * ex,
-            inv * ey
-        ));
-    }
+    vf_parts.extend(crate::joins::transform(
+        &job.masks, job.zoom, job.eye_x, job.eye_y,
+    ));
     vf_parts.push(format!(
         "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1",
         target_w, target_h, target_w, target_h
     ));
     vf_parts.push(look_filter(look).to_string());
+    if let Some(name) = &job.hold {
+        let ms = crate::transitions::DISSOLVE_MS;
+        // Normalize VFR footage first. FFmpeg blend may evaluate T in
+        // the secondary stream time base. N counts incoming frames from 1.
+        let alpha = format!("min(1,(N-1)*1000/({target_fps:.3}*{ms}))");
+        vf_parts.push(format!("fps={target_fps:.3},format=yuv420p[incoming];movie=filename=../{name}:dec_threads=1,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=0.25,scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,{},format=yuv420p[previous];[incoming][previous]blend=enable='lt(t,{ms}/1000)':all_expr='A*{alpha}+B*(1-{alpha})'",look_filter(look)));
+    }
+    if job.black {
+        vf_parts.push(format!(
+            "fade=t=in:d=0.15,fade=t=out:st={:.6}:d=0.15",
+            job.dur - 0.15
+        ))
+    }
     if job.fade {
         vf_parts.push("fade=t=in:st=0:d=0.12".into())
     }

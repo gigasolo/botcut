@@ -19,6 +19,8 @@ struct Shot {
     crop: [i32; 4],
     masks: Vec<[u32; 4]>,
     fade: bool,
+    black: bool,
+    hold: Option<std::path::PathBuf>,
 }
 fn ns(v: &Value) -> u64 {
     (v.as_f64().unwrap_or_default() * 1e9).round() as u64
@@ -85,7 +87,35 @@ fn shots(p: &Value) -> Result<Vec<Shot>> {
         } else {
             vec![]
         };
+        let mut hold = None;
+        if screen["dissolve"] == true && !out.is_empty() {
+            let prev: &Shot = out.last().unwrap();
+            if crate::transitions::eligible(
+                (prev.end - prev.start) / 1_000_000,
+                ns(&s["video_end"]).saturating_sub(ns(&s["video_start"])) / 1_000_000,
+            ) {
+                let name = screen["holds"][s["id"].to_string()]
+                    .as_str()
+                    .context("Missing dissolve")?;
+                ensure!(
+                    name.starts_with("join-")
+                        && name.ends_with(".jpg")
+                        && name.len() == 73
+                        && name.as_bytes()[5..69].iter().all(u8::is_ascii_hexdigit),
+                    "Invalid dissolve"
+                );
+                hold = Some(
+                    Path::new(p["preview_audio"].as_str().context("Missing preview")?)
+                        .parent()
+                        .context("Missing cache")?
+                        .join(name),
+                );
+            }
+        }
         out.push(Shot {
+            hold,
+            black: screen["black"] == true
+                && ns(&s["video_end"]).saturating_sub(ns(&s["video_start"])) >= 500_000_000,
             masks,
             fade: screen["fade"] == true
                 && !out.is_empty()
@@ -128,6 +158,7 @@ struct Decoder {
     sink: AppSink,
     next: Option<gst::Sample>,
     shot: Shot,
+    still: Option<image::RgbaImage>,
 }
 impl Decoder {
     fn open(s: &Shot, t: u64) -> Result<Self> {
@@ -166,6 +197,7 @@ impl Decoder {
             sink,
             next: None,
             shot: s.clone(),
+            still: None,
         };
         d.jump(s, t)?;
         Ok(d)
@@ -173,13 +205,36 @@ impl Decoder {
     fn jump(&mut self, s: &Shot, t: u64) -> Result<()> {
         self.first = true;
         self.shot = s.clone();
+        self.still = None;
         seek(&self.pipe, s.source + t.saturating_sub(s.start))?;
         self.pipe.0.set_state(State::Playing)?;
-        self.next = Some(
-            self.sink
-                .try_pull_sample(ClockTime::from_seconds(6))
-                .context("Video seek timed out")?,
-        );
+        let sample = self
+            .sink
+            .try_pull_sample(ClockTime::from_seconds(6))
+            .context("Video seek timed out")?;
+        // Standby decoders prepare the still off the playback thread.
+        if let Some(path) = s
+            .hold
+            .as_ref()
+            .filter(|_| t.saturating_sub(s.start) < crate::transitions::DISSOLVE_MS * 1_000_000)
+        {
+            let fmt = sample
+                .caps()
+                .and_then(|caps| caps.structure(0))
+                .context("Missing video format")?;
+            let w = fmt.get::<i32>("width")? as u32;
+            let h = fmt.get::<i32>("height")? as u32;
+            if self.still.is_none() {
+                let mut still = image::open(path)?
+                    .resize_exact(w, h, image::imageops::FilterType::Triangle)
+                    .into_rgba8();
+                for p in still.pixels_mut() {
+                    p.0.swap(0, 2)
+                }
+                self.still = Some(still);
+            }
+        }
+        self.next = Some(sample);
         Ok(())
     }
     fn frame(&mut self, t: u64) -> Result<Option<Frame>> {
@@ -228,6 +283,24 @@ impl Decoder {
             for row in (y * h / 10000)..(b * h).div_ceil(10000) {
                 for col in (x * w / 10000)..(r * w).div_ceil(10000) {
                     image.put_pixel(col, row, image::Rgba([0, 0, 0, 255]))
+                }
+            }
+        }
+        let elapsed = stamp.saturating_sub(self.shot.source);
+        let duration = crate::transitions::DISSOLVE_MS * 1_000_000;
+        if let Some(still) = self.still.as_ref().filter(|_| elapsed < duration) {
+            let alpha = (elapsed * 256 / duration) as u32;
+            for (a, b) in image.as_mut().iter_mut().zip(still.as_raw()) {
+                *a = (((*a as u32) * alpha + (*b as u32) * (256 - alpha)) >> 8) as u8;
+            }
+        }
+        if self.shot.black {
+            let t = elapsed.min((self.shot.end - self.shot.start).saturating_sub(elapsed));
+            if t < duration {
+                for px in image.pixels_mut() {
+                    for v in &mut px.0[..3] {
+                        *v = (*v as u64 * t / duration) as u8
+                    }
                 }
             }
         }

@@ -185,6 +185,7 @@ impl Job {
                 .map(|n| (e["done"].as_u64().unwrap_or(0), n));
             self.units = match e["phase"].as_str() {
                 Some("render" | "analysis") => "frames",
+                Some("joins") => "joins",
                 Some("scan") => "samples",
                 Some("probe") => "files",
                 _ => "units",

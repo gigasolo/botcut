@@ -1140,6 +1140,7 @@ pub fn finish(p: &mut Project, cache: &Path) -> Result<(), String> {
         );
     }
     crate::screen::prepare(p)?;
+    crate::joins::prepare(p, cache)?;
     if !p.story.screen.redact {
         for s in p.timeline.iter().take(12) {
             let c = p

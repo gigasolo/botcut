@@ -4,7 +4,10 @@ use crate::{director, edl::Project, events, story};
 use std::path::Path;
 
 fn near(a: &Project, b: &Project) -> bool {
-    if a.story.screen.redact != b.story.screen.redact || a.story.screen.fade != b.story.screen.fade
+    if a.story.screen.dissolve != b.story.screen.dissolve
+        || a.story.screen.black != b.story.screen.black
+        || a.story.screen.redact != b.story.screen.redact
+        || a.story.screen.fade != b.story.screen.fade
     {
         return false;
     }

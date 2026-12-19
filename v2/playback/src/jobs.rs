@@ -35,6 +35,30 @@ pub struct Request {
     pub output: Option<PathBuf>,
     pub edit: Option<Value>,
 }
+// Studio requests put the trusted operation and revision before user text.
+fn hosted(args: &[String]) -> bool {
+    args.first().is_some_and(|s| s == "direct")
+        && (args.get(4).is_some_and(|s| s == "--ask") && args.get(5).is_some_and(|s| s == "grok")
+            || args.get(4).is_some_and(|s| s != "--ask")
+                && args
+                    .iter()
+                    .rev()
+                    .nth(2)
+                    .is_some_and(|s| s == "--review-timing")
+                && args.iter().rev().nth(1).is_some_and(|s| s == "--seconds"))
+}
+#[test]
+fn explicit_hosted_only() {
+    let check = |s: &str| hosted(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>());
+    assert!(check("direct file --revision rev --ask grok request"));
+    assert!(check(
+        "direct file --revision rev --new-cut --review-timing --seconds 90"
+    ));
+    assert!(!check(
+        "direct file --revision rev --ask huey --review-timing"
+    ));
+    assert!(!check("campaign file --revision rev --ask grok request"));
+}
 impl Request {
     fn revision(&self) -> Option<&str> {
         if self.args.get(2).map(String::as_str) == Some("--revision") {
@@ -87,9 +111,12 @@ impl Request {
                 "Another job is active or was interrupted. Reopen the project to recover."
             )
         })?;
-        let child = Command::new(program)
+        let mut command = Command::new(program);
+        if !hosted(&args) {
+            command.env_remove("XAI_API_KEY");
+        }
+        let child = command
             .args(&args)
-            .env_remove("XAI_API_KEY")
             .env("BOTCUT_SW_ROUTE", route.unwrap_or(""))
             .env("BOTCUT_STAGE", stage.path())
             .env("BOTCUT_JOB", &id)
@@ -122,6 +149,7 @@ impl Request {
             commit: false,
             receipt: None,
             audit: None,
+            variant: String::new(),
             units: "",
             cancel: false,
             finished: false,
@@ -144,6 +172,7 @@ pub struct Job {
     pub commit: bool,
     receipt: Option<String>,
     pub audit: Option<String>,
+    pub variant: String,
     pub units: &'static str,
     pub cancel: bool,
     finished: bool,
@@ -187,10 +216,19 @@ impl Job {
                 .map(|n| (e["done"].as_u64().unwrap_or(0), n));
             self.units = match e["phase"].as_str() {
                 Some("audio_report") => {
-                    self.audit = Some(self.stage.clone());
+                    if self.request.args[0] != "campaign"
+                        || self.stage.starts_with("Check")
+                        || self.stage.starts_with("Silent")
+                    {
+                        self.audit = Some(self.stage.clone());
+                    }
                     ""
                 }
                 Some("render" | "analysis") => "frames",
+                Some("variant") => {
+                    self.variant = format!("{} / {} · {}", e["done"], e["total"], self.stage);
+                    "videos"
+                }
                 Some("joins") => "joins",
                 Some("scan") => "samples",
                 Some("probe") => "files",
@@ -244,7 +282,14 @@ impl Job {
                 "Engine stopped before confirming the save"
             );
             if let Some(out) = &self.request.output {
-                ensure!(out.is_file(), "Export missing")
+                ensure!(
+                    if self.request.args[0] == "campaign" {
+                        out.join("campaign.txt").is_file()
+                    } else {
+                        out.is_file()
+                    },
+                    "Export missing"
+                )
             } else {
                 let expected = self
                     .receipt

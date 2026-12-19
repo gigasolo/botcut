@@ -245,6 +245,19 @@ impl Studio {
     }
     pub(super) fn finish(&mut self, r: Request) -> Result<()> {
         if let Some(out) = r.output {
+            if r.args[0] == "campaign" {
+                self.output = Some(out);
+                self.panel = Panel::Moments;
+                self.message = format!(
+                    "Campaign ready · {} videos",
+                    if r.args.iter().any(|v| v == "--pack") {
+                        15
+                    } else {
+                        3
+                    }
+                );
+                return Ok(());
+            }
             self.output = Some(out);
             self.panel = Panel::Moments;
             self.message = format!(
@@ -377,6 +390,13 @@ impl Studio {
                     "--file-filter=BotCut projects | *.edl.json",
                 ]);
             }
+            Prompt::Campaign(_) => {
+                cmd.args([
+                    "--file-selection",
+                    "--directory",
+                    "--title=Choose a parent folder for the campaign",
+                ]);
+            }
             Prompt::Save => {
                 cmd.args([
                     "--file-selection",
@@ -428,6 +448,31 @@ impl Studio {
         }
         match kind {
             Prompt::Open | Prompt::Project => self.open(s.lines().map(PathBuf::from).collect()),
+            Prompt::Campaign(pack) => {
+                let mut r = self.request("campaign", "Building campaign".into());
+                let folder = PathBuf::from(s).join(format!(
+                    "BotCut V{} {}",
+                    version(&self.p),
+                    if pack { "campaign" } else { "formats" }
+                ));
+                ensure!(
+                    !folder.exists(),
+                    "Campaign folder exists. Choose a different parent folder."
+                );
+                r.args.extend(["--out".into(), path(&folder)]);
+                r.output = Some(folder);
+                if pack {
+                    r.args.push("--pack".into())
+                }
+                if self.p["story"]["screen"]["redact"] == true {
+                    ensure!(self.reviewed && !pack, "Review this masked cut first.");
+                    r.args.push("--reviewed-masks".into())
+                }
+                if self.burn {
+                    r.args.push("--captions".into())
+                }
+                self.start(r)
+            }
             Prompt::Save => {
                 let out = if s.ends_with(".mp4") {
                     s
@@ -580,7 +625,7 @@ impl Studio {
             }
             A::Show(play) => {
                 if let Some(out) = &self.output {
-                    let f = if play {
+                    let f = if play || out.is_dir() {
                         out.as_path()
                     } else {
                         out.parent().context("Missing export folder")?

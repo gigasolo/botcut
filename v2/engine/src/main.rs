@@ -1,5 +1,6 @@
 mod alternatives;
 mod ask;
+mod campaign;
 mod director;
 mod dsp;
 mod edl;
@@ -1010,6 +1011,7 @@ fn main() -> ExitCode {
         "recover" => preview::recover(&args[2..]),
         "ingest" => cmd_ingest(&args[2..]),
         "direct" => cmd_direct(&args[2..]),
+        "campaign" => campaign::run(&args[2..]),
         "export" => cmd_export(&args[2..]),
         "play" => cmd_play(&args[2..]),
         "-h" | "--help" | "help" => {

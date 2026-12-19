@@ -309,7 +309,7 @@ impl Studio {
                         .child(label("Brief locked while processing"))
                         .child(txt(&d["brief"]).to_owned());
                 } else {
-                    if !self.advanced {
+                    if !self.advanced && !self.finishing {
                         body = body
                             .child(label("Direction"))
                             .child(self.field_view(0, w, cx));
@@ -368,15 +368,56 @@ impl Studio {
                             body = body.child(label("Cleanup keeps the full take."))
                         }
                     }
-                    body = body.child(btn(
-                        cx,
-                        if self.advanced {
-                            "Back to brief"
-                        } else {
-                            "More options"
-                        },
-                        A::Advanced,
-                    ));
+                    body = body.child(
+                        row()
+                            .child(btn(
+                                cx,
+                                if self.advanced {
+                                    "Back to brief"
+                                } else {
+                                    "More options"
+                                },
+                                A::Advanced,
+                            ))
+                            .child(btn(
+                                cx,
+                                if self.finishing {
+                                    "Back to brief"
+                                } else {
+                                    "Audio & captions"
+                                },
+                                A::FinishOptions,
+                            )),
+                    );
+                    if self.finishing {
+                        for (key, title, items) in [
+                            (
+                                "voice",
+                                "Voice",
+                                &[("original", "Standard"), ("speech", "Speech")][..],
+                            ),
+                            (
+                                "caption-style",
+                                "Caption style",
+                                &[("classic", "Classic"), ("bold", "Bold"), ("words", "Words")][..],
+                            ),
+                        ] {
+                            let mut choices = row();
+                            for &(id, name) in items {
+                                choices = choices.child(
+                                    btn(cx, name, A::Select(key, id))
+                                        .when(d[key] == id, |el| el.bg(rgb(ACTIVE))),
+                                );
+                            }
+                            body = body.child(label(title)).child(choices);
+                            if key == "voice" {
+                                body = body.child(label(
+                                    "Speech reduces background noise before music is mixed.",
+                                ))
+                            }
+                        }
+                        body=body.child(label("Words uses recorded word timing when available. Subtitle files keep complete phrases."));
+                    }
                     if self.advanced {
                         body = body
                             .gap_1()
@@ -906,7 +947,13 @@ impl Render for Studio {
                 )
             }
             if self.caption {
-                if let Some(cue) = list(&self.p["story"]["cues"])
+                let style = txt(&self.p["story"]["caption_style"]);
+                let key = if style == "words" {
+                    "word_cues"
+                } else {
+                    "cues"
+                };
+                if let Some(cue) = list(&self.p["story"][key])
                     .iter()
                     .find(|c| num(&c["start"]) <= self.time && num(&c["end"]) > self.time)
                 {
@@ -918,6 +965,11 @@ impl Render for Studio {
                             .px_2()
                             .bg(rgba(0x000000cc))
                             .text_size(px(19.))
+                            .when(matches!(style, "bold" | "words"), |el| {
+                                el.text_color(rgb(0xffd500))
+                                    .text_size(px(23.))
+                                    .font_weight(FontWeight::BOLD)
+                            })
                             .child(txt(&cue["text"]).to_owned()),
                     )
                 }

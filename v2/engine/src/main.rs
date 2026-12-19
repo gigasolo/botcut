@@ -40,7 +40,7 @@ fn usage() {
         "BotCut v2 Engine (pure Rust)\n\n\
          Usage:\n\
          \x20 botcut-engine ingest <file1> [file2 ...] --out <project.edl.json> [--mode demo|update|cleanup] [--brief TEXT] [--seconds N] [--reference VERSION] [--transcript FILE] [--stt local|vad|superwhisper|xai] [--cloud-director] [--edit light|tight] [--motion subtle|off] [--broll <file>] [--music <file>] [--prompt \"...\"]\n\
-         \x20 botcut-engine direct <project.edl.json> [--new-cut | --switch-cut N] [--strategy balanced|action|benefit|all] [--review-timing] [--screen frame,waits,dissolve,black,redact|off] [--pointer-track FILE] [--ranker local|auto|huey|duey] [--edit light|tight] [--motion subtle|off] [--mode demo|update|cleanup] [--brief TEXT] [--seconds N] [--reference VERSION] [--replace-shot INDEX FILE] [--cloud-director] [--rebuild-only] [--prompt \"...\"] [--pacing 0.0..1.0] [--energy 0.0..1.0] [--polish 0.0..1.0] [--look clean|cinema|social]\n\
+         \x20 botcut-engine direct <project.edl.json> [--new-cut | --switch-cut N] [--strategy balanced|action|benefit|all] [--review-timing] [--voice original|speech] [--caption-style classic|bold|words] [--screen frame,waits,dissolve,black,redact|off] [--pointer-track FILE] [--ranker local|auto|huey|duey] [--edit light|tight] [--motion subtle|off] [--mode demo|update|cleanup] [--brief TEXT] [--seconds N] [--reference VERSION] [--replace-shot INDEX FILE] [--cloud-director] [--rebuild-only] [--prompt \"...\"] [--pacing 0.0..1.0] [--energy 0.0..1.0] [--polish 0.0..1.0] [--look clean|cinema|social]\n\
          \x20 botcut-engine export <project.edl.json> --out <movie.mp4> [--captions] [--reviewed-masks] [--replace]\n\
          \x20 botcut-engine play <project.edl.json>"
     );
@@ -440,6 +440,16 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
             let prosody =
                 dsp::utterance_prosody(&buf, seg.start, seg.end, seg.words.len(), mclip.rms_db);
             let line_id = project.lines.len();
+            if seg.measured
+                && seg.words.iter().all(|w| {
+                    w.start >= seg.start - 0.05 && w.end <= seg.end + 0.05 && w.end > w.start
+                })
+                && seg.words.windows(2).all(|w| w[0].end <= w[1].start)
+            {
+                project.story.aligned.push(line_id);
+            } else {
+                project.story.estimated.push(line_id);
+            }
             project.lines.push(Line {
                 id: line_id,
                 beat: String::new(),
@@ -532,6 +542,19 @@ fn cmd_direct(args: &[String]) -> Result<(), String> {
                 revision_checked = true;
                 i += 1;
                 verify_revision(&edl_path, args.get(i).ok_or("Missing revision")?)?;
+            }
+            "--voice" | "--caption-style" => {
+                visual = true;
+                let key = &args[i];
+                i += 1;
+                let value = args.get(i).ok_or("Missing finish option")?.as_str();
+                match (key.as_str(), value) {
+                    ("--voice", "original" | "speech") => project.story.speech = value == "speech",
+                    ("--caption-style", "classic" | "bold" | "words") => {
+                        project.story.caption_style = value.into()
+                    }
+                    _ => return Err("Unknown voice or caption style".into()),
+                }
             }
             "--picture-only" => {
                 picture_only = true;
@@ -811,6 +834,7 @@ fn cmd_direct(args: &[String]) -> Result<(), String> {
                 }
             }
             screen::frame(&mut project);
+            story::compile(&mut project)?;
         } else {
             director::rebuild_timeline(&mut project)?
         }

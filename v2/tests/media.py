@@ -482,6 +482,31 @@ fi
         self.run_tool("ffprobe", "-v", "error", video)
         self.assertEqual(project.read_bytes(), original)
 
+    def test_speech_and_measured_word_captions(self):
+        path = self.dir / "voice.edl.json"
+        (self.dir / "words.json").write_text(json.dumps({"segments": [
+            {"start": 1, "end": 2.5, "text": "Select source.", "words": [
+                {"word": "Select", "start": 1, "end": 1.55},
+                {"word": "source.", "start": 1.6, "end": 2.5}]},
+            {"start": 3, "end": 4.5, "text": "Only if permissions allow."}]}))
+        self.run_tool(ENGINE, "ingest", self.source(440), "--transcript", "words.json", "--out", path)
+        old = json.loads(path.read_text())
+        self.run_tool(ENGINE, "direct", path, "--picture-only", "--voice", "speech", "--caption-style", "words")
+        new = json.loads(path.read_text())
+        self.assertEqual(new["timeline"], old["timeline"])
+        self.assertNotEqual(new["preview_audio"], old["preview_audio"])
+        cues = new["story"]["word_cues"]
+        self.assertEqual([c["text"] for c in cues], ["Select", "source.", "Only if permissions allow."])
+        self.assertAlmostEqual(cues[1]["start"] - cues[0]["start"], .6, places=3)
+        self.run_tool(ENGINE, "export", path, "--captions", "--out", "voice.mp4")
+        self.assertIn("Select source.", (self.dir / "voice.srt").read_text())
+        pixels = self.run_tool("ffmpeg", "-v", "error", "-ss", str(cues[0]["start"]+.2),
+                               "-i", "voice.mp4", "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
+        self.assertGreater(max(pixels[1::3]), 165)
+        self.assertAlmostEqual(self.tone("voice.mp4"), 440, delta=4)
+        self.run_tool(ENGINE, "direct", path, "--switch-cut", "1")
+        self.assertEqual(json.loads(path.read_text())["preview_audio"], old["preview_audio"])
+
     def test_captions_and_manual_revisions(self):
         src = self.source(440)
         (self.dir / "words.json").write_text(json.dumps({"segments": [

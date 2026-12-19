@@ -798,6 +798,46 @@ pub fn mix_timeline(project: &Project, cache_dir: &Path, out_wav: &Path) -> Resu
         // Covers replace the picture only. Never introduce a second microphone.
     }
 
+    if project.story.speech {
+        crate::events::stage("Reducing background noise");
+        // afftdn has a two-hop (25 ms) delay at 48 kHz. Flush its tail
+        // before trimming that delay, preserving the exact sample count.
+        let tmp = || {
+            tempfile::Builder::new()
+                .suffix(".wav")
+                .tempfile_in(cache_dir)
+                .map_err(|e| e.to_string())
+        };
+        let input = tmp()?;
+        let output = tmp()?;
+        write_wav_f32(
+            input.path(),
+            &AudioBuffer {
+                sample_rate: sr,
+                channels: 2,
+                samples: mix,
+            },
+        )?;
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-y", "-i"])
+            .arg(input.path())
+            .args([
+                "-af",
+                "apad=pad_len=1200,afftdn=nr=6:nf=-42,atrim=start_sample=1200,asetpts=N/SR/TB",
+                "-c:a",
+                "pcm_f32le",
+            ])
+            .arg(output.path())
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !ok.success() {
+            return Err("Speech cleanup failed".into());
+        }
+        mix = read_wav_f32(output.path())?.samples;
+        if mix.len() != total_frames * 2 {
+            return Err("Speech cleanup changed duration".into());
+        }
+    }
     // Sidechain music ducking if music_path is set
     if !project.music_path.is_empty() && Path::new(&project.music_path).exists() {
         let music_wav = cache_dir.join(format!(
@@ -807,7 +847,8 @@ pub fn mix_timeline(project: &Project, cache_dir: &Path, out_wav: &Path) -> Resu
         if !music_wav.exists() {
             media::decode_wav_48k(Path::new(&project.music_path), &music_wav)?;
         }
-        if let Ok(mbuf) = read_wav_f32(&music_wav) {
+        {
+            let mbuf = read_wav_f32(&music_wav)?;
             let mstereo = mbuf.to_stereo();
             apply_sidechain_ducking(&mut mix, &mstereo, sr, project.dials.audio_polish);
         }

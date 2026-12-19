@@ -1284,7 +1284,13 @@ pub fn direct_with_provider(project: &mut Project, cloud: bool) -> Result<(), St
         let offers_per_line: Vec<Vec<CutOffer>> = project
             .lines
             .iter()
-            .map(|l| propose_cut_offers(l, project.silences_for(l.clip_id)))
+            .map(|l| {
+                if project.story.estimated.contains(&l.id) || project.story.pinned.contains(&l.id) {
+                    vec![]
+                } else {
+                    propose_cut_offers(l, project.silences_for(l.clip_id))
+                }
+            })
             .collect();
 
         // Apply deterministic cut offers by default (model can refine/override)

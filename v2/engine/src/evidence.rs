@@ -176,8 +176,7 @@ fn ignores_global_motion() {
 // Optional hosted second opinion. Numeric evidence only and a fixed
 // vocabulary for the result. No free-form model output reaches the project.
 pub fn review(p: &mut Project) -> Result<(), String> {
-    use serde_json::{json, Value};
-    use std::io::Write;
+    use serde_json::json;
     events::stage("Grok 4.7 is checking cut timing and screen activity");
     let key = std::env::var("XAI_API_KEY")
         .ok()
@@ -197,6 +196,40 @@ pub fn review(p: &mut Project) -> Result<(), String> {
         })
         .collect();
     let body = json!({"model":"grok-4.7","messages":[{"role":"system","content":"Review a product demo using [shot id, seconds, screen change count]. Reply with exactly one label: ok, slow_opening, too_fast, or little_evidence."},{"role":"user","content":json!({"seconds_target":p.story.limit,"shots":shots}).to_string()}]});
+    let data = chat(&key, body)?;
+    let note = match data["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+    {
+        "ok" => "No pacing concern flagged.",
+        "slow_opening" => "Check how quickly the first action appears.",
+        "too_fast" => "Check whether each step stays visible long enough.",
+        "little_evidence" => "Check that the viewer can see the result.",
+        _ => return Err("Invalid timing review".into()),
+    };
+    p.story.review_note(format!("Grok timing review · {note}"));
+    Ok(())
+}
+
+pub fn classify(payload: &str) -> Result<String, String> {
+    use serde_json::json;
+    events::stage("Grok 4.7 is reading your request");
+    let key = std::env::var("XAI_API_KEY")
+        .ok()
+        .filter(|k| !k.trim().is_empty() && !k.contains(['\r', '\n']))
+        .ok_or("Grok needs XAI_API_KEY. Choose Local or Qwen4.")?;
+    let body = json!({"model":"grok-4.7","messages":[{"role":"system","content":crate::ask::SYSTEM},{"role":"user","content":payload}]});
+    let data = chat(&key, body)?;
+    Ok(data["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .to_string())
+}
+
+fn chat(key: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
+    use std::io::Write;
     let err = "Grok review failed. No cut saved. Retry or turn off review.";
     let mut child = Command::new("curl")
         .args([
@@ -229,17 +262,5 @@ pub fn review(p: &mut Project) -> Result<(), String> {
         return Err(err.into());
     }
     let data: Value = serde_json::from_slice(&out.stdout).map_err(|_| err)?;
-    let note = match data["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-    {
-        "ok" => "No pacing concern flagged.",
-        "slow_opening" => "Check how quickly the first action appears.",
-        "too_fast" => "Check whether each step stays visible long enough.",
-        "little_evidence" => "Check that the viewer can see the result.",
-        _ => return Err(err.into()),
-    };
-    p.story.review_note(format!("Grok timing review · {note}"));
-    Ok(())
+    Ok(data)
 }

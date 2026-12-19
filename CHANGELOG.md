@@ -2,6 +2,11 @@
 
 User-facing changes in this fork. Dates are the days the work landed on `master`.
 
+## 2026-12-18 · Phase 10 · Ask for an edit
+
+- Type or dictate a request in Edit brief. Create a new cut from the displayed version and see what changed.
+- Choose on-device commands, Qwen4 on Huey or Duey, or Grok 4.7. Transcript matching stays local.
+
 ## 2026-12-18 · Phase 11 · Voice and captions
 
 - Added optional speech noise reduction before music ducking and a loudness and peak check on the encoded MP4.

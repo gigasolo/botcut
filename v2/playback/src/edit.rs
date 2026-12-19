@@ -190,6 +190,7 @@ impl Studio {
                 .unwrap_or_else(|| brief(&p));
             self.reset_fields();
             self.advanced = false;
+            self.asking = false;
             self.finishing = false;
             self.custom = !matches!(self.draft["limit"].as_u64(), Some(15 | 30 | 60 | 90));
         }
@@ -530,6 +531,11 @@ impl Studio {
             _ if self.busy() => return Ok(()),
             A::Confirm | A::Back | A::LocalOnly => {}
             A::Custom => self.custom = true,
+            A::Ask => {
+                self.asking = !self.asking;
+                self.advanced = false;
+                self.finishing = false;
+            }
             A::Advanced => {
                 self.advanced = !self.advanced;
                 self.finishing = false;
@@ -634,7 +640,18 @@ impl Studio {
                     .fold(version(&self.p), u64::max)
                     + 1;
                 let mut r = self.request("direct", format!("Creating V{n}"));
+                if self.asking {
+                    r.args.extend([
+                        "--ask".into(),
+                        txt(&self.draft["editor"]).into(),
+                        txt(&self.draft["ask"]).trim().into(),
+                    ]);
+                    return self.start(r);
+                }
                 let mut base = brief(&self.p);
+                for k in ["ask", "editor"] {
+                    base[k] = self.draft[k].clone();
+                }
                 let mut options = vec![];
                 let mut changed = false;
                 for key in ["frame", "waits", "black", "dissolve", "fade", "redact"] {

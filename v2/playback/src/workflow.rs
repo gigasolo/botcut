@@ -10,6 +10,8 @@ pub fn brief(p: &Value) -> Value {
     let s = &p["story"];
     let rank = txt(&s["ranker"]);
     let mut value = json!({"strategy":match txt(&s["strategy"]){""=>"balanced",v=>v},"review":"off","mode":s["mode"],"brief":txt(&s["brief"]),"limit":s["limit"],"reference":txt(&s["reference"]),"ranker":if rank.is_empty(){"local"}else{rank}});
+    value["ask"] = json!("");
+    value["editor"] = json!("local");
     value["voice"] = json!(if s["speech"] == true {
         "speech"
     } else {
@@ -130,6 +132,9 @@ impl Studio {
         }
     }
     pub fn valid_limit(&self) -> bool {
+        if self.asking {
+            return (1..=600).contains(&txt(&self.draft["ask"]).trim().chars().count());
+        }
         self.draft["mode"] == "cleanup"
             || self.draft["limit"]
                 .as_u64()

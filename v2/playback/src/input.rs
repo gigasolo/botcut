@@ -302,13 +302,14 @@ mod tests {
     }
 }
 
-pub const KEYS: [&str; 3] = ["brief", "limit", "reference"];
+pub const KEYS: [&str; 4] = ["brief", "limit", "reference", "ask"];
 impl Studio {
     pub fn reset_fields(&mut self) {
         self.fields = [
             Field::multiline(txt(&self.draft["brief"])),
             Field::new(&limit_text(&self.draft["limit"])),
             Field::new(txt(&self.draft["reference"])),
+            Field::multiline(txt(&self.draft["ask"])),
         ];
         self.field = None;
     }
@@ -407,12 +408,12 @@ impl Studio {
             .bg(rgb(0x121210))
             .text_size(px(16.))
             .p_2()
-            .min_h(px(if n == 0 { 64. } else { 38. }))
+            .min_h(px(if n == 0 || n == 3 { 64. } else { 38. }))
             .flex_none()
             .border_1()
             .rounded_md()
             .border_color(rgb(if active { 0x7393ff } else { 0x54524b }))
-            .when(n == 0, |d| {
+            .when(n == 0 || n == 3, |d| {
                 d.max_h(px(116.))
                     .overflow_y_scroll()
                     .track_scroll(&f.scroll)

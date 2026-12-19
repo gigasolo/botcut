@@ -60,7 +60,7 @@ fn copy(p: &Project) -> (String, String) {
     }
     (title, text)
 }
-fn images(dir: &Path, name: &str, seconds: f64) -> Result<(), String> {
+fn images(dir: &Path, name: &str, seconds: f64, accent: &str) -> Result<(), String> {
     let thumb = format!("{name}-thumbnail.jpg");
     let run = |args: &[&str]| -> Result<(), String> {
         let status = Command::new("ffmpeg")
@@ -87,7 +87,13 @@ fn images(dir: &Path, name: &str, seconds: f64) -> Result<(), String> {
         "1",
         &thumb,
     ])?;
-    run(&["-i",&thumb,"-vf","drawbox=color=black@0.60:t=fill,drawtext=textfile=title.txt:expansion=none:fontsize=min(w\\,h)/22:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2:line_spacing=10","-frames:v","1","-update","1",&format!("{name}-title.png")])
+    let color = match accent {
+        "mint" => "0x8AF5B4",
+        "sky" => "0x8DE3FF",
+        "gold" => "0xFFD500",
+        _ => "white",
+    };
+    run(&["-i",&thumb,"-vf",&format!("drawbox=color=black@0.60:t=fill,drawtext=textfile=title.txt:expansion=none:fontsize=min(w\\,h)/22:fontcolor={color}:x=(w-text_w)/2:y=(h-text_h)/2:line_spacing=10"),"-frames:v","1","-update","1",&format!("{name}-title.png")])
 }
 pub fn run(args: &[String]) -> Result<(), String> {
     let file = crate::abs_path(Path::new(args.first().ok_or("Choose a project")?));
@@ -225,7 +231,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 Some(size),
             )?;
             events::stage("Preparing thumbnail and title card");
-            images(&dir, name, actual)?;
+            images(&dir, name, actual, &p.story.accent)?;
         }
     }
     fs::write(tmp.path().join("campaign.txt"), report).map_err(|e| e.to_string())?;

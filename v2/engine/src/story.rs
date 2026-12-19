@@ -23,6 +23,8 @@ pub struct Cue {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Story {
+    pub accent: String,
+    pub terms: String,
     pub instruction: String,
     pub summary: String,
     pub speech: bool,
@@ -173,6 +175,25 @@ fn action(t: &str) -> bool {
     ]
     .iter()
     .any(|w| t.contains(w))
+}
+fn candidate_text(t: &str, background: bool) -> String {
+    if !background {
+        return scrub(t);
+    }
+    let lower = t.to_lowercase();
+    if action(&lower) {
+        "action"
+    } else if result(&lower) {
+        "benefit"
+    } else {
+        "speech"
+    }
+    .into()
+}
+#[test]
+fn background_has_no_transcript() {
+    assert_eq!(candidate_text("Click secret@example.com", true), "action");
+    assert_eq!(candidate_text("Pat 2398 Main Street", true), "speech");
 }
 fn scrub(t: &str) -> String {
     t.split_whitespace()
@@ -365,15 +386,16 @@ fn nominate(p: &Project, model: &str, shortlist: &[(usize, &Line)]) -> Result<us
         .unwrap_or_else(|_| "11436".into())
         .parse::<u16>()
         .map_err(|_| "BOTCUT_LOCAL_PORT should be a loopback port number")?;
+    let background = std::env::var_os("BOTCUT_BACKGROUND").is_some();
     let rows: Vec<_> = shortlist
         .iter()
         .map(|(_, l)| {
             json!({
-                "id":l.id,"seconds":l.end-l.start,"screen_changes":hits(p,l),"interactions":interactions(p,l),"speech":scrub(&l.text)
+                "id":l.id,"seconds":l.end-l.start,"screen_changes":hits(p,l),"interactions":interactions(p,l),"speech":candidate_text(&l.text,background)
             })
         })
         .collect();
-    let input = json!({"mode":p.story.mode,"brief":scrub(&p.story.brief),"strategy":p.story.strategy,"candidates":rows});
+    let input = json!({"mode":p.story.mode,"brief":if background{String::new()}else{scrub(&p.story.brief)},"strategy":p.story.strategy,"candidates":rows});
     let request = json!({"model":model,"temperature":0,"max_tokens":100,
     "response_format":{"type":"json_object"},
     "messages":[
@@ -654,8 +676,9 @@ pub fn select(p: &mut Project) -> Result<(), String> {
         && shortlist.len() > 1
         && shortlist.iter().any(|(_, l)| !l.words.is_empty())
     {
-        let rows:Vec<_>=shortlist.iter().filter(|(_,l)|!l.words.is_empty()).map(|(_,l)|serde_json::json!({"id":l.id,"source":l.clip_id,"start":l.start,"seconds":l.end-l.start,"screen_changes":hits(p,l),"interactions":interactions(p,l),"speech":scrub(&l.text)})).collect();
-        let prompt = serde_json::json!({"target":left,"mode":p.story.mode,"brief":scrub(&p.story.brief),"strategy":p.story.strategy,"candidates":rows});
+        let background = std::env::var_os("BOTCUT_BACKGROUND").is_some();
+        let rows:Vec<_>=shortlist.iter().filter(|(_,l)|!l.words.is_empty()).map(|(_,l)|serde_json::json!({"id":l.id,"source":l.clip_id,"start":l.start,"seconds":l.end-l.start,"screen_changes":hits(p,l),"interactions":interactions(p,l),"speech":candidate_text(&l.text,background)})).collect();
+        let prompt = serde_json::json!({"target":left,"mode":p.story.mode,"brief":if background{String::new()}else{scrub(&p.story.brief)},"strategy":p.story.strategy,"candidates":rows});
         let (worker, body) = crate::qwen::rank(&p.story.ranker, &prompt.to_string())?;
         let (id, selected) = plan(&body, &shortlist)
             .ok_or("Qwen4 returned an ineligible story. No new cut was saved.")?;
@@ -1008,6 +1031,11 @@ pub fn compile(p: &mut Project) -> Result<(), String> {
             cue.end = cue.end.max(cue.start + 1.1).min(stop);
         }
     }
+    if !p.story.screen.redact && !p.story.terms.is_empty() {
+        for c in cues.iter_mut().chain(word_cues.iter_mut()) {
+            c.text = brand_text(&c.text, &p.story.terms);
+        }
+    }
     p.story.word_cues = word_cues;
     p.story.cues = cues;
     Ok(())
@@ -1271,4 +1299,27 @@ pub fn finish(p: &mut Project, cache: &Path) -> Result<(), String> {
     p.preview_audio = preview.to_string_lossy().into_owned();
     storage::check_sources(p)?;
     Ok(())
+}
+
+fn brand_text(text: &str, terms: &str) -> String {
+    text.split_whitespace()
+        .map(|token| {
+            let core = token.trim_matches(|c: char| c.is_ascii_punctuation());
+            let canonical = terms
+                .split_whitespace()
+                .find(|t| t.eq_ignore_ascii_case(core));
+            match canonical {
+                Some(t) if !core.is_empty() => token.replacen(core, t, 1),
+                _ => token.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+#[test]
+fn preserve_product_punctuation() {
+    assert_eq!(
+        brand_text("Try botcut, with GPui.", "BotCut GPUI"),
+        "Try BotCut, with GPUI."
+    );
 }

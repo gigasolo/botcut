@@ -125,6 +125,12 @@ fn build_segment_ass(
     let height_for_text = height.min(width * 5 / 4);
     let bold = matches!(project.story.caption_style.as_str(), "bold" | "words");
     let (color, border) = if bold { ("00D5FF", 3) } else { ("FFFFFF", 1) };
+    let color = match project.story.accent.as_str() {
+        "mint" => "B4F58A",
+        "sky" => "FFE38D",
+        "gold" => "00D5FF",
+        _ => color,
+    };
     let font_size = ((height_for_text as f64) * if bold { 0.059 } else { 0.048 }).round() as u32;
     let margin_v = ((height as f64) * 0.075).round() as u32;
     let span_dur = (span_t_end - span_t_start).max(0.05);

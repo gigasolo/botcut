@@ -33,3 +33,9 @@ if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$tmp
 install -m644 "$tmp/botcut-v2.desktop" "$app/botcut-v2.desktop"
 if command -v update-desktop-database >/dev/null; then update-desktop-database "$app"; fi
 echo "Installed $app/botcut-v2.desktop"
+watcher="$HOME/.local/bin/botcut-watch"
+if [[ ! -e "$watcher" && ! -L "$watcher" ]]; then
+    ln -s "$ROOT/bin/watch-recordings" "$watcher"
+elif [[ "$(realpath "$watcher")" != "$ROOT/bin/watch-recordings" ]]; then
+    echo "Existing botcut-watch retained. Run $ROOT/bin/watch-recordings directly." >&2
+fi

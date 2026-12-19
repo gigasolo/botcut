@@ -59,6 +59,11 @@ fn difference(old: &Value, new: &Value) -> String {
         {
             return format!("Screen effects changed · Same length as V{v}");
         }
+        if brief(old)["terms"] != brief(new)["terms"]
+            || brief(old)["accent"] != brief(new)["accent"]
+        {
+            return format!("Brand settings changed · Same footage as V{v}");
+        }
         if brief(old)["voice"] != brief(new)["voice"]
             || brief(old)["caption-style"] != brief(new)["caption-style"]
         {
@@ -375,6 +380,21 @@ impl Studio {
     fn prompt(&mut self, kind: Prompt) {
         let mut cmd = Command::new("zenity");
         match kind {
+            Prompt::Terms => {
+                cmd.args([
+                    "--entry",
+                    "--title=Product spellings",
+                    "--text=Separate product names with spaces. Only capitalization changes.",
+                    &format!("--entry-text={}", txt(&self.draft["terms"])),
+                ]);
+            }
+            Prompt::Preset => {
+                cmd.args([
+                    "--entry",
+                    "--title=Save current cut settings",
+                    "--text=Name this local editing and export preset",
+                ]);
+            }
             Prompt::Open => {
                 cmd.args([
                     "--file-selection",
@@ -447,6 +467,17 @@ impl Studio {
             return Ok(());
         }
         match kind {
+            Prompt::Preset => self.save_template(&s),
+            Prompt::Terms => {
+                ensure!(
+                    s.len() <= 300
+                        && s.split_whitespace()
+                            .all(|w| w.chars().all(|c| c.is_alphanumeric() || c == '-')),
+                    "Use letters, digits, hyphens and spaces"
+                );
+                self.draft["terms"] = json!(s);
+                Ok(())
+            }
             Prompt::Open | Prompt::Project => self.open(s.lines().map(PathBuf::from).collect()),
             Prompt::Campaign(pack) => {
                 let mut r = self.request("campaign", "Building campaign".into());
@@ -575,6 +606,9 @@ impl Studio {
             }
             _ if self.busy() => return Ok(()),
             A::Confirm | A::Back | A::LocalOnly => {}
+            A::Feedback(accept) => return self.feedback(accept),
+            A::ApplyStyle(i) => return self.apply_style(i),
+            A::Forget(i) => return self.forget(i),
             A::Custom => self.custom = true,
             A::Ask => {
                 self.asking = !self.asking;
@@ -716,7 +750,7 @@ impl Studio {
                         },
                     ]);
                 }
-                for k in ["voice", "caption-style"] {
+                for k in ["voice", "caption-style", "terms", "accent"] {
                     if base[k] != self.draft[k] {
                         r.args
                             .extend([format!("--{k}"), txt(&self.draft[k]).into()]);

@@ -4,6 +4,7 @@ mod transitions;
 mod edit;
 mod input;
 mod jobs;
+mod preferences;
 mod timeline;
 mod view;
 mod workflow;
@@ -55,6 +56,8 @@ enum Panel {
 enum Prompt {
     Open,
     Save,
+    Terms,
+    Preset,
     Campaign(bool),
     Replace(usize),
     Project,
@@ -64,6 +67,9 @@ enum Prompt {
 enum Intent {
     Close,
     Advanced,
+    Feedback(bool),
+    ApplyStyle(Option<usize>),
+    Forget(Option<usize>),
     FinishOptions,
     Ask,
     Custom,
@@ -100,6 +106,7 @@ enum Intent {
     Reviewed,
 }
 struct Studio {
+    preferences: Value,
     focus: Option<FocusHandle>,
     file: PathBuf,
     p: Value,
@@ -160,6 +167,7 @@ struct Studio {
 impl Studio {
     fn new(focus: Option<FocusHandle>, silent: bool) -> Self {
         Self {
+            preferences: preferences::read(),
             focus,
             file: PathBuf::new(),
             p: Value::Null,

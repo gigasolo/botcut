@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Opt-in background drafting for new, closed GigaStreamer recordings."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+
+ENGINE = Path(__file__).resolve().parents[1] / "engine/target/release/botcut-engine"
+RECORDING = re.compile(r"gigastreamer_[0-9]+(?:_[0-9]+)?[.](?:mp4|mkv)")
+QUIET = 12
+
+
+def identity(path):
+    s = path.stat(follow_symlinks=False)
+    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+
+def candidates(folder):
+    return {p for p in folder.iterdir() if RECORDING.fullmatch(p.name)
+            and not p.is_symlink() and p.is_file()}
+
+
+def write(path, text):
+    tmp = path.with_suffix(".pending")
+    tmp.write_text(text + "\n")
+    tmp.replace(path)
+
+
+def notify(message):
+    print(message, flush=True)
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "BotCut", message], check=False)
+
+
+def draft(source, expected, work, worker):
+    if subprocess.run(["fuser", "-s", str(source)], capture_output=True).returncode != 1:
+        return False
+    with source.open("rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    if expected != identity(source):
+        return False
+    ledger = work / (digest + ".state")
+    out = work / (digest + ".edl.json")
+    if out.exists() or (ledger.exists() and ledger.read_text().strip() == "ready"):
+        return True
+    write(ledger, "checking")
+    try:
+        info = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "V:0",
+                                        "-show_entries", "stream=codec_name:format=duration",
+                                        "-of", "json", str(source)], timeout=30)
+        video = json.loads(info)
+        if not video.get("streams") or not float(video["format"]["duration"]) > 0:
+            raise ValueError("Missing picture")
+        write(ledger, "drafting")
+        print("Preparing draft · " + worker, flush=True)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("XAI_API_KEY", "BOTCUT_JOB", "BOTCUT_STAGE", "BOTCUT_LOCAL_MODEL")}
+        env.update(BOTCUT_BACKGROUND="1", HF_HUB_OFFLINE="1")
+        subprocess.run(["timeout", "-k", "10", "3600", str(ENGINE), "ingest", str(source),
+                        "--mode", "demo", "--seconds", "30", "--stt", "local",
+                        "--ranker", worker, "--out", str(out)], check=True, env=env)
+        if identity(source) != expected:
+            raise ValueError("Recording changed")
+        subprocess.run([str(ENGINE), "verify", str(out)], env=env, check=True)
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+        write(ledger, "failed")
+        notify("Draft failed. Check the recording and import manually.")
+        return True
+    write(ledger, "ready")
+    notify(f"Draft ready · {out}")
+    return True
+
+
+def watch(folder, work, worker):
+    work.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = (work / "watch.lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    existing = candidates(folder)
+    pending = {}
+    print(f"Watching for new recordings · {worker}", flush=True)
+    while True:
+        time.sleep(2)
+        current = candidates(folder)
+        existing.intersection_update(current)
+        for path in sorted(current - existing):
+            try:
+                stamp = identity(path)
+                if path not in pending or pending[path][0] != stamp:
+                    pending[path] = stamp, time.monotonic()
+                elif time.monotonic() - pending[path][1] >= QUIET:
+                    if draft(path, stamp, work, worker):
+                        existing.add(path)
+                        pending.pop(path)
+            except FileNotFoundError:
+                pending.pop(path, None)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--folder", type=Path, default=Path.home() / "Videos/GigaStreamer")
+    parser.add_argument("--drafts", type=Path, default=Path.home() / "Videos/BotCut/Drafts")
+    parser.add_argument("--worker", choices=("local", "huey", "duey"), default="local")
+    parser.add_argument("--share-timing", action="store_true",
+                        help="Allow timing, shot IDs and action labels on the selected worker")
+    args = parser.parse_args()
+    if args.worker != "local" and not args.share_timing:
+        parser.error("Specify --share-timing to send timing and action labels to a worker.")
+    if not all(shutil.which(s) for s in ("fuser", "ffprobe", "timeout")) or not ENGINE.is_file():
+        parser.error("Install BotCut, psmisc, coreutils and FFmpeg first.")
+    os.umask(0o077)
+    watch(args.folder.resolve(strict=True), args.drafts.resolve(), args.worker)
+
+
+if __name__ == "__main__":
+    main()

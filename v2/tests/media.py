@@ -482,6 +482,20 @@ fi
         self.run_tool("ffprobe", "-v", "error", video)
         self.assertEqual(project.read_bytes(), original)
 
+    def test_brand_changes_only_derived_copy(self):
+        path = self.dir / "brand.edl.json"
+        (self.dir / "words.json").write_text(json.dumps({"segments": [
+            {"start": 1, "end": 4, "text": "Open botcut and select a cut."}]}))
+        self.run_tool(ENGINE, "ingest", self.source(440), "--transcript", "words.json", "--out", path)
+        original = json.loads(path.read_text())
+        self.run_tool(ENGINE, "direct", path, "--picture-only", "--terms", "BotCut", "--accent", "mint")
+        styled = json.loads(path.read_text())
+        self.assertEqual(styled["lines"], original["lines"])
+        self.assertIn("BotCut", styled["story"]["cues"][0]["text"])
+        self.assertEqual(styled["story"]["accent"], "mint")
+        self.run_tool(ENGINE, "direct", path, "--switch-cut", "1")
+        self.assertEqual(json.loads(path.read_text())["story"]["cues"], original["story"]["cues"])
+
     def test_campaign_package_isolated(self):
         path = self.dir / "campaign.edl.json"
         self.run_tool(ENGINE, "ingest", self.source(440), "--stt", "vad", "--out", path)

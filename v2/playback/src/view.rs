@@ -68,7 +68,9 @@ impl Studio {
         let idle = !self.busy();
         let mut body = col().px_3().pb_3().pt_2();
         let mut tabs = row().flex_wrap();
-        if !p.is_null() {
+        if self.panel == P::Settings {
+            tabs = tabs.child(div().flex_1().child("Settings"));
+        } else if !p.is_null() {
             for (panel, title) in [
                 (P::Moments, "Moments"),
                 (P::Transcript, "Transcript"),
@@ -461,6 +463,26 @@ impl Studio {
                         }
                         body=body.child(label("Words uses recorded word timing when available. Subtitle files keep complete phrases."));
                     }
+                    if self.finishing {
+                        let mut colors = row();
+                        for (id, name) in [
+                            ("default", "Default"),
+                            ("mint", "Mint"),
+                            ("sky", "Sky"),
+                            ("gold", "Gold"),
+                        ] {
+                            colors = colors.child(
+                                btn(cx, name, A::Select("accent", id))
+                                    .when(d["accent"] == id, |el| el.bg(rgb(ACTIVE))),
+                            );
+                        }
+                        body = body.child(label("Caption and title color")).child(colors);
+                        if d["redact"] != "on" {
+                            body = body
+                                .child(btn(cx, "Product spellings…", A::Prompt(Prompt::Terms)))
+                                .child(label(txt(&d["terms"]).to_owned()));
+                        }
+                    }
                     if self.advanced {
                         body = body
                             .gap_1()
@@ -607,12 +629,57 @@ impl Studio {
                 body = body.child("Transcription for new imports").child(self.route_label()).child(label(
                     "Superwhisper follows its own configuration and may send audio to the cloud.",
                 ));
+                let mut routes = row();
                 for (s, t) in [(false, "On this device"), (true, "Superwhisper")] {
-                    body = body.child(
+                    routes = routes.child(
                         btn(cx, t, A::Stt(s)).when(s == self.superwhisper, |d| d.bg(rgb(ACTIVE))),
                     )
                 }
+                body = body.child(routes);
                 if !p.is_null() && idle {
+                    body = body
+                        .child(div().pt_2().child("Editing preferences"))
+                        .child(label(format!(
+                            "Learn from the style of V{} on this device?",
+                            version(p)
+                        )))
+                        .child(
+                            row()
+                                .child(
+                                    btn(cx, "Accept", A::Feedback(true))
+                                        .when(self.current_vote() == Some(true), |el| {
+                                            el.bg(rgb(ACTIVE))
+                                        }),
+                                )
+                                .child(
+                                    btn(cx, "Reject", A::Feedback(false))
+                                        .when(self.current_vote() == Some(false), |el| {
+                                            el.bg(rgb(ACTIVE))
+                                        }),
+                                ),
+                        )
+                        .when(self.can_suggest(), |el| {
+                            el.child(primary(cx, "Use suggested brief", A::ApplyStyle(None)))
+                        })
+                        .when(
+                            self.preferences["votes"]
+                                .as_object()
+                                .is_some_and(|o| !o.is_empty()),
+                            |el| el.child(btn(cx, "Reset votes", A::Forget(None))),
+                        )
+                        .child(label("Reuse editing, caption and export settings."))
+                        .child(btn(
+                            cx,
+                            "Save current cut as preset…",
+                            A::Prompt(Prompt::Preset),
+                        ));
+                    for (i, v) in list(&self.preferences["templates"]).iter().enumerate() {
+                        body = body.child(
+                            row()
+                                .child(btn(cx, txt(&v["name"]).to_owned(), A::ApplyStyle(Some(i))))
+                                .child(btn(cx, "Remove", A::Forget(Some(i)))),
+                        );
+                    }
                     body = body
                         .child(btn(cx, "Optimize preview", A::Optimize))
                         .child(label(
@@ -1029,6 +1096,13 @@ impl Render for Studio {
                                     .text_size(px(23.))
                                     .font_weight(FontWeight::BOLD)
                             })
+                            .text_color(rgb(match txt(&self.p["story"]["accent"]) {
+                                "mint" => 0x8af5b4,
+                                "sky" => 0x8de3ff,
+                                "gold" => 0xffd500,
+                                _ if matches!(style, "bold" | "words") => 0xffd500,
+                                _ => 0xffffff,
+                            }))
                             .child(txt(&cue["text"]).to_owned()),
                     )
                 }
@@ -1144,7 +1218,7 @@ impl Render for Studio {
                     ))
                 })
                 .when(
-                    idle && (!show || !matches!(self.panel, P::Brief | P::Export)),
+                    idle && (!show || !matches!(self.panel, P::Brief | P::Export | P::Settings)),
                     |d| {
                         d.child(
                             primary(

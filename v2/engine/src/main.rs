@@ -568,6 +568,25 @@ fn cmd_direct(args: &[String]) -> Result<(), String> {
                 i += 1;
                 verify_revision(&edl_path, args.get(i).ok_or("Missing revision")?)?;
             }
+            "--accent" | "--terms" => {
+                visual = true;
+                let key = &args[i];
+                i += 1;
+                let v = args.get(i).ok_or("Expected a brand setting")?;
+                match key.as_str() {
+                    "--accent" if matches!(v.as_str(), "default" | "mint" | "sky" | "gold") => {
+                        project.story.accent = v.clone()
+                    }
+                    "--terms"
+                        if v.len() <= 300
+                            && v.split_whitespace()
+                                .all(|t| t.chars().all(|c| c.is_alphanumeric() || c == '-')) =>
+                    {
+                        project.story.terms = v.clone()
+                    }
+                    _ => return Err("Check the brand color and product spellings".into()),
+                }
+            }
             "--voice" | "--caption-style" => {
                 visual = true;
                 let key = &args[i];

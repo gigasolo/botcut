@@ -2,6 +2,11 @@
 
 User-facing changes in this fork. Dates are the days the work landed on `master`.
 
+## 2026-12-18 · Phase 13 · Preferences and background drafts
+
+- Rate cut styles locally and reuse named presets. Apply product capitalization and high-contrast colors to a new cut.
+- Install the optional botcut-watch command for new GigaStreamer recordings. It stays off until started. Background Qwen4 selection requires separate consent to share timing and action labels.
+
 ## 2026-12-18 · Phase 12 · Campaign exports
 
 - Create three formats of the displayed cut or a 15-video campaign. Include thumbnails, standalone title cards, subtitle files and transcript-based social drafts. No automatic posting.

@@ -10,6 +10,11 @@ pub fn brief(p: &Value) -> Value {
     let s = &p["story"];
     let rank = txt(&s["ranker"]);
     let mut value = json!({"strategy":match txt(&s["strategy"]){""=>"balanced",v=>v},"review":"off","mode":s["mode"],"brief":txt(&s["brief"]),"limit":s["limit"],"reference":txt(&s["reference"]),"ranker":if rank.is_empty(){"local"}else{rank}});
+    value["accent"] = json!(match txt(&s["accent"]) {
+        "" => "default",
+        v => v,
+    });
+    value["terms"] = json!(txt(&s["terms"]));
     value["ask"] = json!("");
     value["editor"] = json!("local");
     value["voice"] = json!(if s["speech"] == true {

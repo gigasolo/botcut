@@ -1,5 +1,11 @@
 # BotCut
 
+**Native GPUI video editor (v2)** · Run `v2/bin/build`, then `v2/bin/install-desktop`. Open **BotCut v2** from the app launcher or run `botcut-v2` and drop a screen recording. See the [v2 guide](v2/SCHEMA.md) for local speech recognition, the review workflow, export and playback checks. GStreamer plays source video against mastered audio. Use **Edit brief → Create new cut** to save a new numbered version. The [product review](docs/gtm-review.md) explains the original failures and the release criteria.
+
+For multiple openings, choose **Edit brief → More options → Try all**. The same panel offers reversible framing, wait trimming, fades and local text masks. [Read the editing guide](v2/SCHEMA.md#direct-a-cut) and [Phase 8 and 9 review decisions](docs/phase-8-9.md).
+
+## Original Qt editor
+
 A fork of [Omacut](https://github.com/omacom/omacut) by David Heinemeier Hansson (MIT), extended with AI rough cuts from `botcut-cli`. Original copyright and license retained in `LICENSE`.
 
 Drop the shots for one movie and BotCut cuts it: Grok keeps the lines worth saying, lays your B-roll over them, and ffmpeg renders the result. You change the cut by dropping or keeping lines, by asking in a chat, or by trimming the finished movie on a filmstrip. On Omarchy, the interface follows your theme's accent color.

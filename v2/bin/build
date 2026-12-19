@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
+cargo build --manifest-path "$ROOT/engine/Cargo.toml" --release --locked
+cargo build --manifest-path "$ROOT/playback/Cargo.toml" --locked -j "${BOTCUT_BUILD_JOBS:-6}"
+echo "Built BotCut. Run $ROOT/bin/run"

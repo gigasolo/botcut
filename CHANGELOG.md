@@ -2,6 +2,11 @@
 
 User-facing changes in this fork. Dates are the days the work landed on `master`.
 
+## 2026-12-18 · Native BotCut v2
+
+- Added the GPUI editor alongside the original Qt application. Edit a brief, create numbered cuts, compare versions and export the displayed cut with optional captions.
+- Added local transcription, optional Superwhisper and Qwen4 routes, progress and recovery, alternative openings, reversible screen effects and sampled text masks.
+
 ## 2026-11-24
 
 - **Live title overlay:** **Add a title card…** now defaults to **Live overlay**, fading clean white Swiss typography over the opening 3 seconds of live video (with no silent freeze or bolted-on intro). When a live title is set, auto-hook lifting is suppressed so the movie opens smoothly on the actual opening footage, and the overlay fade stays mathematically continuous across cuts in the first 3.2 seconds. **Solid** (offline typographic card) and **AI art** cards remain available for standalone 3-second shots.

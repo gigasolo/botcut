@@ -1,0 +1,343 @@
+//! Screen edits are decisions on source ranges. Only numeric coordinates,
+//! sample counts and range identities are stored. No recognized text.
+use crate::{
+    edl::{Clip, Line, Project},
+    events,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    process::{Command, Stdio},
+};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Screen {
+    pub frame: bool,
+    pub redact: bool,
+    pub waits: bool,
+    pub fade: bool,
+    pub pointer: BTreeMap<usize, Vec<[f64; 3]>>,
+    pub scans: BTreeMap<usize, Scan>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Scan {
+    source: String,
+    start: i64,
+    end: i64,
+    samples: usize,
+    // source-space left, top, right, bottom in ten-thousandths
+    pub boxes: Vec<[u32; 4]>,
+}
+pub fn pointer(p: &mut Project, file: &str) -> Result<(), String> {
+    let id = p
+        .clips
+        .iter()
+        .find(|c| c.role == "main")
+        .ok_or("Missing main recording")?
+        .id;
+    let data = std::fs::read(file).map_err(|_| "Cannot read pointer track")?;
+    let points: Vec<[f64; 3]> =
+        serde_json::from_slice(&data).map_err(|_| "Expected [seconds, x, y] samples")?;
+    if points.is_empty()
+        || points.len() > 100000
+        || points.windows(2).any(|s| s[1][0] <= s[0][0])
+        || points.iter().any(|[t, x, y]| {
+            *t < 0.
+                || *t > p.clip_by_id(id).unwrap().duration
+                || !(0.0..=1.).contains(x)
+                || !(0.0..=1.).contains(y)
+        })
+    {
+        return Err("Use increasing source seconds and normalized pointer positions.".into());
+    }
+    p.story.screen.pointer.insert(id, points);
+    Ok(())
+}
+pub fn quiet(p: &Project, l: &Line, start: f64, end: f64) -> bool {
+    let id = l.clip_id;
+    p.story.screen.waits
+        && p.story.mode != "cleanup"
+        && end - start >= 2.5
+        && !p.story.pinned.contains(&l.id)
+        && !p.story.silent.contains(&id)
+        && !p.story.untimed.contains(&id)
+        && l.broll_beat_id < 0
+        && p.stt_backend != "superwhisper"
+        && p.silences_for(id)
+            .iter()
+            .any(|&(a, b)| a <= start + 0.18 && b >= end - 0.18)
+        && p.story
+            .changes
+            .get(&id)
+            .is_some_and(|v| !v.iter().any(|&t| t >= start && t <= end))
+        && [&p.story.activity, &p.story.screen.pointer]
+            .iter()
+            .all(|map| {
+                map.get(&id)
+                    .is_none_or(|points| !points.iter().any(|[t, _, _]| *t >= start && *t <= end))
+            })
+}
+
+fn focus(points: &[[f64; 3]], start: f64, end: f64) -> Option<(f64, f64)> {
+    if end - start < 1.2 {
+        return None;
+    }
+    let (mut n, mut x, mut y) = (0, 0., 0.);
+    let mut first = 0.;
+    let mut last = 0.;
+    for &[t, a, b] in points {
+        if t < start || t >= end {
+            continue;
+        }
+        if n == 0 {
+            (x, y) = (a, b);
+            first = t
+        }
+        if (x - a).abs() > 0.22 || (y - b).abs() > 0.22 {
+            return None;
+        }
+        x += 0.3 * (a - x);
+        y += 0.3 * (b - y);
+        last = t;
+        n += 1;
+    }
+    (n >= 2 && last - first >= 0.35 && (0.06..=0.94).contains(&x) && (0.06..=0.94).contains(&y))
+        .then_some((x.clamp(0.15, 0.85), y.clamp(0.15, 0.70)))
+}
+pub fn frame(p: &mut Project) {
+    let screen = &p.story.screen;
+    if !screen.frame && !screen.redact {
+        return;
+    }
+    for s in &mut p.timeline {
+        s.zoom = 1.;
+        let id = s.video_clip_id;
+        if screen.redact
+            || !screen.frame
+            || s.kind != "main"
+            || s.line_ids.iter().any(|l| p.story.pinned.contains(l))
+        {
+            continue;
+        }
+        let explicit = screen.pointer.get(&id);
+        if explicit.is_none()
+            && p.story
+                .changes
+                .get(&id)
+                .is_some_and(|v| v.iter().any(|&t| t >= s.video_start && t < s.video_end))
+        {
+            continue;
+        }
+        if let Some((x, y)) = explicit
+            .or_else(|| p.story.activity.get(&id))
+            .and_then(|pts| focus(pts, s.video_start, s.video_end))
+        {
+            s.zoom = 1.18;
+            s.eye_x = x;
+            s.eye_y = y;
+        }
+    }
+}
+
+fn sensitive(s: &str) -> bool {
+    let s = s.to_ascii_lowercase();
+    s.contains('@')
+        || s.chars().filter(char::is_ascii_digit).count() >= 7
+        || [
+            "sk-",
+            "ghp_",
+            "github_pat_",
+            "akia",
+            "xoxb-",
+            "bearer",
+            "password",
+            "api_key",
+            "secret=",
+        ]
+        .iter()
+        .any(|prefix| s.contains(prefix))
+}
+fn boxes(tsv: &str) -> Result<Vec<[u32; 4]>, String> {
+    let mut size = None;
+    let mut out = vec![];
+    let mut protect_line = None;
+    for row in tsv.lines().skip(1) {
+        let c: Vec<_> = row.splitn(12, '\t').collect();
+        if c.len() != 12 {
+            continue;
+        }
+        let v = |i: usize| c[i].parse::<u32>().map_err(|_| "Invalid OCR geometry");
+        let (x, y, w, h) = (v(6)?, v(7)?, v(8)?, v(9)?);
+        if c[0] == "1" && w > 0 && h > 0 {
+            size = Some((w, h));
+            continue;
+        }
+        if c[0] != "5" {
+            continue;
+        }
+        let line = &c[1..5];
+        if !sensitive(c[11]) && protect_line.as_deref() != Some(line) {
+            continue;
+        }
+        protect_line = Some(line.to_vec());
+        let (width, height) = size.ok_or("Missing OCR dimensions")?;
+        let norm = |v: u32, dim: u32| ((v as f64 / dim as f64 * 10000.).round() as u32).min(10000);
+        let rect = [
+            norm(x.saturating_sub(14), width),
+            norm(y.saturating_sub(10), height),
+            norm(x + w + 14, width),
+            norm(y + h + 10, height),
+        ];
+        if rect[0] < rect[2] && rect[1] < rect[3] {
+            out.push(rect)
+        }
+    }
+    size.ok_or("OCR did not return page dimensions")?;
+    Ok(out)
+}
+fn sample(c: &Clip, time: f64) -> Result<Vec<[u32; 4]>, String> {
+    let err = "Screen scan failed. Check FFmpeg and local Tesseract, or turn off masking.";
+    let image = Command::new("timeout")
+        .args([
+            "15",
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-threads",
+            "2",
+            "-ss",
+            &format!("{time:.4}"),
+            "-i",
+            &c.path,
+            "-map",
+            "0:V:0",
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=1600:-2",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ])
+        .output()
+        .map_err(|_| err)?;
+    if !image.status.success() || image.stdout.is_empty() {
+        return Err(err.into());
+    }
+    let mut child = Command::new("timeout")
+        .args(["15", "tesseract", "stdin", "stdout", "--psm", "11", "tsv"])
+        .env("OMP_THREAD_LIMIT", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| err)?;
+    let sent = child.stdin.take().unwrap().write_all(&image.stdout);
+    let mut result = child.wait_with_output().map_err(|_| err)?;
+    if sent.is_err() || !result.status.success() {
+        return Err(err.into());
+    }
+    let parsed = boxes(std::str::from_utf8(&result.stdout).map_err(|_| err)?);
+    result.stdout.fill(0);
+    parsed
+}
+fn ranges(p: &Project) -> Result<BTreeMap<usize, Scan>, String> {
+    let mut scans = BTreeMap::new();
+    for s in &p.timeline {
+        let duration = s.video_end - s.video_start;
+        if duration <= 0. {
+            return Err("Invalid shot duration".into());
+        }
+        scans.insert(
+            s.id,
+            Scan {
+                source: p
+                    .story
+                    .sources
+                    .get(&s.video_clip_id)
+                    .ok_or("Missing scan source")?
+                    .clone(),
+                start: (s.video_start * 1000.).round() as i64,
+                end: (s.video_end * 1000.).round() as i64,
+                samples: ((duration * 1000.).round() / 2000.).ceil().clamp(1., 30.) as usize,
+                boxes: vec![],
+            },
+        );
+    }
+    Ok(scans)
+}
+impl Scan {
+    fn matches(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.start == other.start
+            && self.end == other.end
+            && self.samples == other.samples
+            && self.boxes.len() <= 128
+            && self
+                .boxes
+                .iter()
+                .all(|&[x, y, r, b]| x < r && y < b && r <= 10000 && b <= 10000)
+    }
+}
+pub fn verify(p: &Project) -> Result<(), String> {
+    if p.story.screen.redact
+        && ranges(p)?.iter().any(|(id, expected)| {
+            !p.story
+                .screen
+                .scans
+                .get(id)
+                .is_some_and(|scan| scan.matches(expected))
+        })
+    {
+        return Err("Screen scan is stale. Create a new masked cut before exporting.".into());
+    }
+    Ok(())
+}
+
+pub fn prepare(p: &mut Project) -> Result<(), String> {
+    if p.story.screen.frame {
+        let n = p.timeline.iter().filter(|s| s.zoom > 1.001).count();
+        p.story.warnings.push(format!(
+            "Auto frame · {n} of {} shots enlarged. Check the edges.",
+            p.timeline.len()
+        ));
+    }
+    if !p.story.screen.redact {
+        p.story.screen.scans.clear();
+        return Ok(());
+    }
+    let mut scans = ranges(p)?;
+    let total: usize = scans.values().map(|v| v.samples).sum();
+    let mut done = 0;
+    for s in &p.timeline {
+        let scan = scans.get_mut(&s.id).unwrap();
+        if let Some(old) = p.story.screen.scans.get(&s.id).filter(|v| v.matches(scan)) {
+            *scan = old.clone();
+            done += scan.samples;
+            continue;
+        }
+        for i in 0..scan.samples {
+            events::emit("scan", "Checking screen samples", done, total);
+            let t = s.video_start
+                + (s.video_end - s.video_start) * (i as f64 + 0.5) / scan.samples as f64;
+            for rect in sample(p.clip_by_id(s.video_clip_id).ok_or("Missing source")?, t)? {
+                if !scan.boxes.contains(&rect) {
+                    scan.boxes.push(rect)
+                }
+                if scan.boxes.len() > 128 {
+                    return Err("Too many private regions. Remove the sensitive shot.".into());
+                }
+            }
+            done += 1;
+        }
+    }
+    let count: usize = scans.values().map(|v| v.boxes.len()).sum();
+    p.story.screen.scans = scans;
+    p.story.warnings.push(format!("{count} masks across {total} samples. Check for missed text, audio and captions before exporting."));
+    verify(p)
+}

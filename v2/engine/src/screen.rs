@@ -18,6 +18,9 @@ pub struct Screen {
     pub redact: bool,
     pub waits: bool,
     pub fade: bool,
+    pub dissolve: bool,
+    pub black: bool,
+    pub holds: BTreeMap<usize, String>,
     pub pointer: BTreeMap<usize, Vec<[f64; 3]>>,
     pub scans: BTreeMap<usize, Scan>,
 }
@@ -106,6 +109,41 @@ fn focus(points: &[[f64; 3]], start: f64, end: f64) -> Option<(f64, f64)> {
     (n >= 2 && last - first >= 0.35 && (0.06..=0.94).contains(&x) && (0.06..=0.94).contains(&y))
         .then_some((x.clamp(0.15, 0.85), y.clamp(0.15, 0.70)))
 }
+// A single stray activity sample need not veto an otherwise stable control.
+// Keep explicit tracks strict and avoid zooming during page changes.
+fn activity_focus(points: &[[f64; 3]], start: f64, end: f64) -> Option<(f64, f64)> {
+    let local: Vec<_> = points
+        .iter()
+        .copied()
+        .filter(|p| p[0] >= start && p[0] < end)
+        .collect();
+    if local.len() < 6 {
+        return focus(&local, start, end);
+    }
+    let mut center = [0.; 2];
+    for i in 0..2 {
+        let mut axis: Vec<_> = local.iter().map(|p| p[i + 1]).collect();
+        axis.sort_by(f64::total_cmp);
+        center[i] = axis[axis.len() / 2];
+    }
+    let cluster: Vec<_> = local
+        .iter()
+        .copied()
+        .filter(|p| (p[1] - center[0]).abs() < 0.11 && (p[2] - center[1]).abs() < 0.11)
+        .collect();
+    if cluster.len() * 5 < local.len() * 4 {
+        return None;
+    }
+    focus(&cluster, start, end)
+}
+#[test]
+fn require_dominant_activity() {
+    let mut pts: Vec<_> = (0..6).map(|n| [n as f64, 0.8, 0.3]).collect();
+    pts[0][1] = 0.1;
+    assert!(activity_focus(&pts, 0., 6.).is_some());
+    pts[1][1] = 0.1;
+    assert!(activity_focus(&pts, 0., 6.).is_none());
+}
 pub fn frame(p: &mut Project) {
     let screen = &p.story.screen;
     if !screen.frame && !screen.redact {
@@ -130,10 +168,14 @@ pub fn frame(p: &mut Project) {
         {
             continue;
         }
-        if let Some((x, y)) = explicit
-            .or_else(|| p.story.activity.get(&id))
-            .and_then(|pts| focus(pts, s.video_start, s.video_end))
-        {
+        if let Some((x, y)) = match explicit {
+            Some(pts) => focus(pts, s.video_start, s.video_end),
+            None => p
+                .story
+                .activity
+                .get(&id)
+                .and_then(|pts| activity_focus(pts, s.video_start, s.video_end)),
+        } {
             s.zoom = 1.18;
             s.eye_x = x;
             s.eye_y = y;

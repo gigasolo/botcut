@@ -2,6 +2,11 @@
 
 User-facing changes in this fork. Dates are the days the work landed on `master`.
 
+## 2026-12-18 · Phase 9.5 · Clean joins
+
+- New cuts default to Clean. Choose Dissolve for a 150 ms blend from the last retained frame, or Via black for deliberate fades. Existing legacy fades stay available in saved versions.
+- Preserve masks across dissolves and ignore isolated movement when framing a stable control.
+
 ## 2026-12-18 · Native BotCut v2
 
 - Added the GPUI editor alongside the original Qt application. Edit a brief, create numbered cuts, compare versions and export the displayed cut with optional captions.

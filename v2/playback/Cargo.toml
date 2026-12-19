@@ -19,3 +19,10 @@ libc = "0.2"
 
 [profile.dev]
 debug = 0
+# Keep the studio responsive while decoding and scaling dissolve stills.
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.botcut-playback]
+opt-level = 1

@@ -5,6 +5,7 @@ mod edl;
 mod events;
 mod evidence;
 mod export;
+mod joins;
 mod json;
 mod media;
 mod preview;
@@ -13,6 +14,8 @@ mod screen;
 mod storage;
 mod story;
 mod stt;
+#[path = "../../transitions.rs"]
+mod transitions;
 
 use edl::{Clip, Line, Project};
 use std::env;
@@ -37,7 +40,7 @@ fn usage() {
         "BotCut v2 Engine (pure Rust)\n\n\
          Usage:\n\
          \x20 botcut-engine ingest <file1> [file2 ...] --out <project.edl.json> [--mode demo|update|cleanup] [--brief TEXT] [--seconds N] [--reference VERSION] [--transcript FILE] [--stt local|vad|superwhisper|xai] [--cloud-director] [--edit light|tight] [--motion subtle|off] [--broll <file>] [--music <file>] [--prompt \"...\"]\n\
-         \x20 botcut-engine direct <project.edl.json> [--new-cut | --switch-cut N] [--strategy balanced|action|benefit|all] [--review-timing] [--screen frame,waits,fade,redact|off] [--pointer-track FILE] [--ranker local|auto|huey|duey] [--edit light|tight] [--motion subtle|off] [--mode demo|update|cleanup] [--brief TEXT] [--seconds N] [--reference VERSION] [--replace-shot INDEX FILE] [--cloud-director] [--rebuild-only] [--prompt \"...\"] [--pacing 0.0..1.0] [--energy 0.0..1.0] [--polish 0.0..1.0] [--look clean|cinema|social]\n\
+         \x20 botcut-engine direct <project.edl.json> [--new-cut | --switch-cut N] [--strategy balanced|action|benefit|all] [--review-timing] [--screen frame,waits,dissolve,black,redact|off] [--pointer-track FILE] [--ranker local|auto|huey|duey] [--edit light|tight] [--motion subtle|off] [--mode demo|update|cleanup] [--brief TEXT] [--seconds N] [--reference VERSION] [--replace-shot INDEX FILE] [--cloud-director] [--rebuild-only] [--prompt \"...\"] [--pacing 0.0..1.0] [--energy 0.0..1.0] [--polish 0.0..1.0] [--look clean|cinema|social]\n\
          \x20 botcut-engine export <project.edl.json> --out <movie.mp4> [--captions] [--reviewed-masks] [--replace]\n\
          \x20 botcut-engine play <project.edl.json>"
     );
@@ -547,6 +550,8 @@ fn cmd_direct(args: &[String]) -> Result<(), String> {
                 screen.frame = false;
                 screen.waits = false;
                 screen.fade = false;
+                screen.dissolve = false;
+                screen.black = false;
                 screen.redact = false;
                 for opt in options.split(',') {
                     match opt {
@@ -555,8 +560,18 @@ fn cmd_direct(args: &[String]) -> Result<(), String> {
                         "waits" => screen.waits = true,
                         "redact" => screen.redact = true,
                         "fade" => screen.fade = true,
+                        "dissolve" => screen.dissolve = true,
+                        "black" => screen.black = true,
                         _ => return Err("Unknown screen option".into()),
                     }
+                }
+                if [screen.dissolve, screen.fade, screen.black]
+                    .into_iter()
+                    .filter(|x| *x)
+                    .count()
+                    > 1
+                {
+                    return Err("Choose one transition".into());
                 }
                 if screen.redact && screen.frame {
                     return Err("Disable auto frame when masking.".into());

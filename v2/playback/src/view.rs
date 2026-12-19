@@ -379,6 +379,7 @@ impl Studio {
                     ));
                     if self.advanced {
                         body = body
+                            .gap_1()
                             .child(label("Reference version (optional)"))
                             .child(self.field_view(2, w, cx));
                         if d["mode"] != "cleanup" {
@@ -434,10 +435,9 @@ impl Studio {
                         for (key, name) in [
                             ("frame", "Auto frame"),
                             ("waits", "Trim waits"),
-                            ("fade", "Fade in"),
                             ("redact", "Mask private text"),
                         ] {
-                            if key == "fade" && (d["redact"] != "on" || d["mode"] != "cleanup") {
+                            if key == "redact" && (d["redact"] != "on" || d["mode"] != "cleanup") {
                                 body = body.child(controls);
                                 controls = row();
                             }
@@ -457,6 +457,33 @@ impl Studio {
                             );
                         }
                         body = body.child(controls);
+                        let mut joins = row();
+                        let selected = if d["black"] == "on" {
+                            "black"
+                        } else if d["dissolve"] == "on" {
+                            "dissolve"
+                        } else if d["fade"] == "on" {
+                            "fade"
+                        } else {
+                            "clean"
+                        };
+                        for (id, name) in [
+                            ("clean", "Clean"),
+                            ("dissolve", "Dissolve"),
+                            ("black", "Via black"),
+                        ] {
+                            joins = joins.child(
+                                btn(cx, name, A::Select("transition", id))
+                                    .when(id == selected, |el| el.bg(rgb(ACTIVE))),
+                            );
+                        }
+                        body = body
+                            .child(label(if selected == "fade" {
+                                "Legacy fade · Choose Clean to remove flashes"
+                            } else {
+                                "Transitions"
+                            }))
+                            .child(joins);
                         if d["redact"] == "on" {
                             body=body.child(label("Local text scan · Full frame. Samples can miss private text. Audio and captions stay unchanged."))
                         }

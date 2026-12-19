@@ -148,10 +148,13 @@ class MediaTests(unittest.TestCase):
         path = self.dir / "private.edl.json"
         self.run_tool("ffmpeg", "-v", "error", "-f", "lavfi", "-i",
                       "color=white:s=960x540:r=30:d=4,drawtext=text='team@example.com':fontcolor=black:fontsize=48:x=180:y=180",
-                      "-c:v", "libx264", "private.mp4")
-        self.run_tool(ENGINE, "ingest", "private.mp4", "--out", path, "--mode", "demo")
+                      "-f", "lavfi", "-i", "sine=d=4", "-c:v", "libx264", "private.mp4")
+        (self.dir / "words.json").write_text(json.dumps({"segments": [
+            {"start": .05, "end": 1.1, "text": "Click the button."},
+            {"start": 2.8, "end": 3.95, "text": "Now the report is complete."}]}))
+        self.run_tool(ENGINE, "ingest", "private.mp4", "--out", path, "--transcript", "words.json")
         self.run_tool(ENGINE, "export", path, "--out", "original.mp4")
-        self.run_tool(ENGINE, "direct", path, "--picture-only", "--screen", "redact")
+        self.run_tool(ENGINE, "direct", path, "--picture-only", "--screen", "redact,dissolve")
         masked = json.loads(path.read_text())
         self.assertNotIn("team@example.com", path.read_text())
         self.assertFalse(masked["story"]["thumbs"])
@@ -170,6 +173,9 @@ class MediaTests(unittest.TestCase):
         app = ENGINE.parents[3] / "playback/target/debug/botcut-playback"
         self.run_tool(app, "--check", path, env={"BOTCUT_FRAME_DIR": str(self.dir)})
         self.assertEqual(max(strip((self.dir / "seek-0.bgra").read_bytes())), 0)
+        hold = masked["story"]["screen"]["holds"]["1"]
+        self.assertLess(max(strip(pixels(Path(masked["preview_audio"]).parent / hold))), 20)
+        self.assertLess(max(strip((self.dir / "seek-1.bgra").read_bytes())), 20)
         masked["story"]["screen"]["scans"]["0"]["start"] += 1
         (self.dir / "stale.json").write_text(json.dumps(masked))
         self.run_tool(ENGINE, "export", "stale.json", "--reviewed-masks", "--out", "stale.mp4", fail=True)
@@ -178,7 +184,7 @@ class MediaTests(unittest.TestCase):
         self.run_tool(ENGINE, "export", path, "--out", "restored.mp4")
         self.assertEqual(strip(pixels("restored.mp4")), strip(pixels("original.mp4")))
 
-    def test_local_motion_centers_a_stable_crop_and_fades_after_cut(self):
+    def test_local_motion_centers_a_stable_crop_and_dissolves_after_cut(self):
         path = self.dir / "motion.edl.json"
         # A flashing control in the upper right and a long pause between two lines.
         self.run_tool("ffmpeg", "-v", "error", "-f", "lavfi", "-i",
@@ -189,7 +195,7 @@ class MediaTests(unittest.TestCase):
             {"start": 0.1, "end": 2.8, "text": "Click the button."},
             {"start": 5, "end": 7.8, "text": "Now the report is complete."}]}))
         self.run_tool(ENGINE, "ingest", "motion.mp4", "--transcript", "words.json", "--out", path)
-        self.run_tool(ENGINE, "direct", path, "--picture-only", "--screen", "frame,fade")
+        self.run_tool(ENGINE, "direct", path, "--picture-only", "--screen", "frame,dissolve")
         cut = json.loads(path.read_text())
         self.assertEqual(len(cut["timeline"]), 2)
         for shot in cut["timeline"]:
@@ -202,9 +208,38 @@ class MediaTests(unittest.TestCase):
             return self.run_tool("ffmpeg", "-v", "error", "-ss", str(time), "-i", "motion-out.mp4",
                                  "-vf", "scale=1:1", "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-")[0]
         join = round(cut["timeline"][1]["timeline_start"] * 30) / 30
-        self.assertLess(level(join), 90)
+        self.assertGreater(level(join), 220)
         self.assertGreater(level(join + .3), 220)
-        self.assertLess((self.dir / "seek-1.bgra").read_bytes()[0], 100)
+        self.assertGreater((self.dir / "seek-1.bgra").read_bytes()[0], 220)
+
+    def test_transition_colors(self):
+        path = self.dir / "colors.edl.json"
+        self.run_tool("ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                      "color=red:s=640x360:d=8:r=30,drawbox=color=blue:t=fill:enable='gte(t,4)'",
+                      "-f", "lavfi", "-i", "sine=d=8", "-c:v", "libx264", "colors.mp4")
+        (self.dir / "words.json").write_text(json.dumps({"segments": [
+            {"start": .1, "end": 2.8, "text": "Click the button."},
+            {"start": 5, "end": 7.8, "text": "Now the report is complete."}]}))
+        self.run_tool(ENGINE, "ingest", "colors.mp4", "--transcript", "words.json", "--out", path)
+        original = json.loads(path.read_text())
+        for mode in ("dissolve", "black", "fade", "off"):
+            self.run_tool(ENGINE, "direct", path, "--picture-only", "--screen", mode)
+            cut = json.loads(path.read_text())
+            self.assertEqual(cut["preview_audio"], original["preview_audio"])
+            join = round(cut["timeline"][1]["timeline_start"] * 30)
+            self.run_tool(ENGINE, "export", path, "--out", mode+".mp4")
+            data = self.run_tool("ffmpeg", "-v", "error", "-i", mode+".mp4",
+                                 "-vf", "scale=2:2", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
+            def rgb(i):
+                return list(data[i*12:i*12+3])
+            self.assertGreater(rgb(join+6)[2], 190)
+            if mode == "dissolve":
+                self.assertGreater(rgb(join)[0], 170)
+                self.assertGreater(min(rgb(join+2)[::2]), 40)
+            elif mode == "off":
+                self.assertGreater(rgb(join)[2], 190)
+            else:
+                self.assertLess(max(rgb(join)), 85)
 
     def test_screen_focus_uses_track_and_preserves_audio(self):
         path = self.dir / "screen.edl.json"

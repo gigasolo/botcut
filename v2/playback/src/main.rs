@@ -1,4 +1,6 @@
-//! BotCut desktop. GPUI owns interaction and a single active job.
+#[path = "../../transitions.rs"]
+mod transitions;
+// BotCut desktop. GPUI owns interaction and a single active job.
 mod edit;
 mod input;
 mod jobs;

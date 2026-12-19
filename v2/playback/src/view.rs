@@ -664,7 +664,12 @@ impl Studio {
                         cx,
                         format!("Save V{} as MP4…", version(p)),
                         A::Prompt(Prompt::Save),
-                    ))
+                    )).child(label("Campaign folder · Wide, square and vertical with thumbnails, title cards and draft copy."))
+                    .child(btn(cx,"This cut · 3 videos…", A::Prompt(Prompt::Campaign(false))));
+                    if !masked {
+                        body=body.child(btn(cx,"Campaign · 15 videos…", A::Prompt(Prompt::Campaign(true))))
+                            .child(label("15, 30, 60 and 90 second targets plus full cleanup. Locked lines may run longer."));
+                    }
                 }
             }
             P::Details => {
@@ -793,7 +798,16 @@ impl Studio {
         } else if let Some(j) = &self.job {
             let t = j.started.elapsed().as_secs();
             d = d
-                .child(format!("{}   {}:{:02}", j.request.title, t / 60, t % 60))
+                .child(format!(
+                    "{}   {}:{:02}",
+                    if j.variant.is_empty() {
+                        &j.request.title
+                    } else {
+                        &j.variant
+                    },
+                    t / 60,
+                    t % 60
+                ))
                 .child(label(j.stage.clone()).flex_1().truncate());
             if let Some((n, total)) = j.progress {
                 d = d.child(label(format!("{n} / {total} {}", j.units))).child(
@@ -838,7 +852,9 @@ impl Studio {
                     d = d.child(btn(cx, "Change worker", A::ChangeWorker))
                 }
             }
-            if self.output.is_some() {
+            if self.output.as_ref().is_some_and(|p| p.is_dir()) {
+                d = d.child(btn(cx, "Open campaign", A::Show(false)));
+            } else if self.output.is_some() {
                 d = d.child(btn(cx, "Play export", A::Show(true))).child(btn(
                     cx,
                     "Show in folder",

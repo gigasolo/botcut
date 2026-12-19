@@ -55,6 +55,7 @@ enum Panel {
 enum Prompt {
     Open,
     Save,
+    Campaign(bool),
     Replace(usize),
     Project,
     Correct(usize, usize),

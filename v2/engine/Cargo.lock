@@ -21,6 +21,7 @@ dependencies = [
 name = "botcut-engine"
 version = "2.0.0"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

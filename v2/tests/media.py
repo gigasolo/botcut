@@ -482,6 +482,23 @@ fi
         self.run_tool("ffprobe", "-v", "error", video)
         self.assertEqual(project.read_bytes(), original)
 
+    def test_campaign_package_isolated(self):
+        path = self.dir / "campaign.edl.json"
+        self.run_tool(ENGINE, "ingest", self.source(440), "--stt", "vad", "--out", path)
+        original = path.read_bytes()
+        out = self.dir / "Review package"
+        self.run_tool(ENGINE, "campaign", path, "--out", out)
+        for name, size in (("wide", "1280x720"), ("square", "1080x1080"), ("vertical", "720x1280")):
+            folder = out / "current"
+            actual = self.run_tool("ffprobe", "-v", "error", "-select_streams", "v:0",
+                                   "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", folder / (name+".mp4"))
+            self.assertEqual(actual.decode().strip(), size)
+            for suffix in ("-thumbnail.jpg", "-title.png"):
+                self.assertGreater((folder / (name+suffix)).stat().st_size, 100)
+        self.assertIn("No timed speech", (folder / "drafts.txt").read_text())
+        self.run_tool(ENGINE, "campaign", path, "--out", out, fail=True)
+        self.assertEqual(original, path.read_bytes())
+
     def test_ask_is_atomic_and_follows_active_cut(self):
         path = self.dir / "ask.edl.json"
         (self.dir / "words.json").write_text(json.dumps({"segments": [

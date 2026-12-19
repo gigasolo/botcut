@@ -2,6 +2,11 @@
 
 User-facing changes in this fork. Dates are the days the work landed on `master`.
 
+## 2026-12-18 · Phase 12 · Campaign exports
+
+- Create three formats of the displayed cut or a 15-video campaign. Include thumbnails, standalone title cards, subtitle files and transcript-based social drafts. No automatic posting.
+- Permit the configured xAI key for explicit Grok desktop requests and keep it out of campaign jobs.
+
 ## 2026-12-18 · Phase 10 · Ask for an edit
 
 - Type or dictate a request in Edit brief. Create a new cut from the displayed version and see what changed.

@@ -122,9 +122,10 @@ fn build_segment_ass(
     width: u32,
     height: u32,
 ) -> Option<String> {
+    let height_for_text = height.min(width * 5 / 4);
     let bold = matches!(project.story.caption_style.as_str(), "bold" | "words");
     let (color, border) = if bold { ("00D5FF", 3) } else { ("FFFFFF", 1) };
-    let font_size = ((height as f64) * if bold { 0.059 } else { 0.048 }).round() as u32;
+    let font_size = ((height_for_text as f64) * if bold { 0.059 } else { 0.048 }).round() as u32;
     let margin_v = ((height as f64) * 0.075).round() as u32;
     let span_dur = (span_t_end - span_t_start).max(0.05);
 
@@ -166,6 +167,7 @@ fn build_segment_ass(
 
 #[derive(Debug, Clone)]
 struct VideoRenderJob {
+    reframe: bool,
     masks: Vec<[u32; 4]>,
     fade: bool,
     black: bool,
@@ -191,6 +193,7 @@ fn build_video_jobs(
     target_fps: f64,
     burn_captions: bool,
     encoder: &str,
+    campaign: bool,
 ) -> Result<Vec<VideoRenderJob>, String> {
     let n = project.timeline.len();
     let mut jobs = Vec::with_capacity(n);
@@ -269,13 +272,22 @@ fn build_video_jobs(
         let fade = project.story.screen.fade && idx > 0 && v_dur >= 1.;
         let black = project.story.screen.black && v_dur >= 0.5;
         let hold = crate::joins::name(project, idx)?;
+        // One stable anchor per shot. Avoid changing the outgoing hold geometry.
+        let reframe = campaign
+            && target_h >= target_w
+            && !project.story.screen.dissolve
+            && !project.story.screen.redact
+            && seg.zoom > 1.001
+            && project.story.screen.frame;
         if hold.as_ref() != project.story.screen.holds.get(&seg.id) {
             return Err("Rebuild this dissolve before exporting.".into());
         }
         use sha2::{Digest, Sha256};
         let seg_hash = format!(
             "{:x}",
-            Sha256::digest(format!("screen-v4|{key}|{masks:?}|{fade}|{black}|{hold:?}").as_bytes())
+            Sha256::digest(
+                format!("screen-v5|{reframe}|{key}|{masks:?}|{fade}|{black}|{hold:?}").as_bytes()
+            )
         );
         let out_seg = render_dir.join(format!("span_{}.mp4", seg_hash));
 
@@ -291,6 +303,7 @@ fn build_video_jobs(
         };
 
         jobs.push(VideoRenderJob {
+            reframe,
             masks,
             fade,
             black,
@@ -361,6 +374,10 @@ fn render_video_segment(
     vf_parts.extend(crate::joins::transform(
         &job.masks, job.zoom, job.eye_x, job.eye_y,
     ));
+    if job.reframe {
+        let r = target_w as f64 / target_h as f64;
+        vf_parts.push(format!("crop=w='min(iw,ih*{r})':h='min(ih,iw/{r})':x='clip(iw*{}-ow/2,0,iw-ow)':y='clip(ih*{}-oh/2,0,ih-oh)'",job.eye_x.clamp(0.,1.),job.eye_y.clamp(0.,1.)));
+    }
     vf_parts.push(format!(
         "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1",
         target_w, target_h, target_w, target_h
@@ -503,6 +520,17 @@ pub fn export_project(
     burn_captions: bool,
     replace: bool,
 ) -> Result<(), String> {
+    render(project, cache_dir, out_mp4, burn_captions, replace, None)
+}
+
+pub(super) fn render(
+    project: &Project,
+    cache_dir: &Path,
+    out_mp4: &Path,
+    burn_captions: bool,
+    replace: bool,
+    geometry: Option<(u32, u32)>,
+) -> Result<(), String> {
     if project.timeline.is_empty() {
         return Err("Timeline is empty — nothing to export.".to_string());
     }
@@ -533,18 +561,24 @@ pub fn export_project(
     let render_dir = cache_dir.join("render");
     fs::create_dir_all(&render_dir).map_err(|e| format!("Failed to create render dir: {}", e))?;
 
-    // 1. Pure-Rust 32-bit float audio mix
-    crate::events::stage("Mixing audio");
-    eprintln!("[export] Mixing 32-bit float audio timeline...");
-    let mixed_wav = render_dir.join("mixed.wav");
-    dsp::mix_timeline(project, &cache_dir, &mixed_wav)?;
+    let mastered_wav = if geometry.is_some() {
+        // Freshly prepared by the campaign worker under the same project lock.
+        PathBuf::from(&project.preview_audio)
+    } else {
+        // 1. Pure-Rust 32-bit float audio mix
+        crate::events::stage("Mixing audio");
+        eprintln!("[export] Mixing 32-bit float audio timeline...");
+        let mixed_wav = render_dir.join("mixed.wav");
+        dsp::mix_timeline(project, &cache_dir, &mixed_wav)?;
 
-    // 2. Two-pass EBU R128 loudnorm + voice polish
-    crate::events::stage("Balancing speech");
-    eprintln!("[export] Mastering voice dynamics (EBU R128 -16 LUFS)...");
-    let mastered_wav = render_dir.join("mastered.wav");
-    master_audio(&mixed_wav, &mastered_wav, project.dials.audio_polish)?;
+        // 2. Two-pass EBU R128 loudnorm + voice polish
+        crate::events::stage("Balancing speech");
+        eprintln!("[export] Mastering voice dynamics (EBU R128 -16 LUFS)...");
+        let mastered_wav = render_dir.join("mastered.wav");
+        master_audio(&mixed_wav, &mastered_wav, project.dials.audio_polish)?;
 
+        mastered_wav
+    };
     // 3. Determine output geometry from main clip
     let main_clip = project
         .clips
@@ -552,7 +586,9 @@ pub fn export_project(
         .find(|c| c.role == "main")
         .or_else(|| project.clips.first())
         .ok_or_else(|| "Project has no clips".to_string())?;
-    let (target_w, target_h) = if project.story.mode == "demo"
+    let (target_w, target_h) = if let Some(size) = geometry {
+        size
+    } else if project.story.mode == "demo"
         && main_clip.width >= 1920
         && main_clip.width >= main_clip.height
     {
@@ -580,6 +616,7 @@ pub fn export_project(
         target_fps,
         burn_captions,
         encoder_label,
+        geometry.is_some(),
     )?;
     let total_jobs = jobs.len();
 
@@ -770,7 +807,9 @@ pub fn export_project(
     crate::events::emit("audio_report", &audit, 0, 0);
     staged.as_file().sync_all().map_err(|e| e.to_string())?;
     crate::storage::check_sources(&mut project.clone())?;
-    crate::events::publish("Saving MP4")?;
+    if geometry.is_none() {
+        crate::events::publish("Saving MP4")?;
+    }
     if replace {
         staged.persist(out_mp4)
     } else {

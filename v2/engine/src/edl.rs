@@ -133,6 +133,9 @@ pub struct DirectorNote {
 
 #[derive(Debug, Clone)]
 pub struct Project {
+    pub cut_id: usize,
+    pub saved_cuts: Vec<JsonValue>,
+    pub story: crate::story::Story,
     pub version: i64,
     pub title: String,
     pub prompt: String,
@@ -156,6 +159,9 @@ pub struct Project {
 impl Default for Project {
     fn default() -> Self {
         Self {
+            cut_id: 1,
+            saved_cuts: vec![],
+            story: Default::default(),
             version: 2,
             title: "Untitled Cut".to_string(),
             prompt: String::new(),
@@ -187,11 +193,36 @@ fn round3(v: f64) -> f64 {
 }
 
 impl Project {
+    // Only inactive versions are stored alongside the working edit. Detach the
+    // list before taking a snapshot so repeated switches never nest history.
+    pub fn change_cut(&mut self, target: Option<usize>) -> Result<(), String> {
+        let mut saved = std::mem::take(&mut self.saved_cuts);
+        let snapshot = self.to_json();
+        if let Some(id) = target {
+            let pos = saved
+                .iter()
+                .position(|cut| cut.get_usize("cut_id") == Some(id))
+                .ok_or("Unknown cut")?;
+            let mut next = Self::from_json(&saved.swap_remove(pos))?;
+            next.title = self.title.clone();
+            *self = next;
+        } else {
+            self.cut_id = saved
+                .iter()
+                .filter_map(|cut| cut.get_usize("cut_id"))
+                .fold(self.cut_id, usize::max)
+                .checked_add(1)
+                .ok_or("Too many cuts")?;
+        }
+        saved.push(snapshot);
+        self.saved_cuts = saved;
+        Ok(())
+    }
     pub fn load(path: &Path) -> Result<Self, String> {
         let data = fs::read_to_string(path)
             .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-        let val = json::parse(&data)
-            .map_err(|e| format!("Failed to parse {}: {}", path.display(), e))?;
+        let val =
+            json::parse(&data).map_err(|e| format!("Failed to parse {}: {}", path.display(), e))?;
         Self::from_json(&val)
     }
 
@@ -203,8 +234,15 @@ impl Project {
             }
         }
         let content = self.to_json().to_pretty_string();
-        fs::write(path, content)
-            .map_err(|e| format!("Failed to write {}: {}", path.display(), e))
+        crate::storage::publish(path, content.as_bytes(), true)
+    }
+
+    pub fn silences_for(&self, id: usize) -> &[(f64, f64)] {
+        self.story
+            .silences
+            .get(&id)
+            .map(Vec::as_slice)
+            .unwrap_or(if id == 0 { &self.silences } else { &[] })
     }
 
     pub fn clip_by_id(&self, id: usize) -> Option<&Clip> {
@@ -217,8 +255,14 @@ impl Project {
                 "edit_mode".into(),
                 JsonValue::String(self.dials.edit_mode.clone()),
             ),
-            ("motion".into(), JsonValue::String(self.dials.motion.clone())),
-            ("pacing".into(), JsonValue::Number(round3(self.dials.pacing))),
+            (
+                "motion".into(),
+                JsonValue::String(self.dials.motion.clone()),
+            ),
+            (
+                "pacing".into(),
+                JsonValue::Number(round3(self.dials.pacing)),
+            ),
             (
                 "visual_energy".into(),
                 JsonValue::Number(round3(self.dials.visual_energy)),
@@ -235,7 +279,10 @@ impl Project {
                 "vaapi_device".into(),
                 JsonValue::String(self.gpu.vaapi_device.clone()),
             ),
-            ("encoder".into(), JsonValue::String(self.gpu.encoder.clone())),
+            (
+                "encoder".into(),
+                JsonValue::String(self.gpu.encoder.clone()),
+            ),
         ]);
 
         let clips = JsonValue::Array(
@@ -426,6 +473,16 @@ impl Project {
         );
 
         JsonValue::Object(vec![
+            ("cut_id".into(), JsonValue::Number(self.cut_id as f64)),
+            (
+                "saved_cuts".into(),
+                JsonValue::Array(self.saved_cuts.clone()),
+            ),
+            (
+                "story".into(),
+                json::parse(&serde_json::to_string(&self.story).expect("serialize story"))
+                    .expect("story JSON"),
+            ),
             ("version".into(), JsonValue::Number(self.version as f64)),
             ("title".into(), JsonValue::String(self.title.clone())),
             ("prompt".into(), JsonValue::String(self.prompt.clone())),
@@ -467,11 +524,14 @@ impl Project {
 
     pub fn from_json(val: &JsonValue) -> Result<Self, String> {
         let mut p = Project::default();
+        p.cut_id = val.get_usize("cut_id").unwrap_or(1);
+        p.saved_cuts = val.get_array("saved_cuts").unwrap_or_default().to_vec();
+        if let Some(story) = val.get("story") {
+            p.story = serde_json::from_str(&story.to_compact_string())
+                .map_err(|e| format!("Invalid story: {e}"))?;
+        }
         p.version = val.get_i64("version").unwrap_or(2);
-        p.title = val
-            .get_str("title")
-            .unwrap_or("Untitled Cut")
-            .to_string();
+        p.title = val.get_str("title").unwrap_or("Untitled Cut").to_string();
         p.prompt = val.get_str("prompt").unwrap_or("").to_string();
         p.stt_backend = val.get_str("stt_backend").unwrap_or("auto").to_string();
         p.music_path = val.get_str("music_path").unwrap_or("").to_string();
@@ -503,7 +563,14 @@ impl Project {
             let motion = d
                 .get_str("motion")
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| if visual_energy <= 0.05 { "off" } else { "subtle" }.to_string());
+                .unwrap_or_else(|| {
+                    if visual_energy <= 0.05 {
+                        "off"
+                    } else {
+                        "subtle"
+                    }
+                    .to_string()
+                });
             p.dials = Dials {
                 edit_mode,
                 motion,

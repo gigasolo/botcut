@@ -1,109 +1,114 @@
-# BotCut v2 Clean-Slate Architecture & Contract
+# BotCut v2 · Product demos
 
-## CLI Interface (`v2/engine/target/release/botcut-engine`)
+Drop a screen recording with narration. BotCut makes one short cut locally. Click a moment to loop its exact range. **Pin** protects the selected lines. **Replace** takes the picture from the beginning of another recording and retains the narration. The replacement must cover the moment. **Original picture** restores the picture.
 
-1. `botcut-engine ingest <file1> [file2 ...] --out <project.edl.json> [--stt superwhisper|xai|local|auto] [--broll <file>] [--music <file>] [--prompt "..."]`
-   - Probes all media files (`ffprobe`), decodes spoken audio once (48 kHz mono/stereo WAV in `<project_dir>/cache/`), computes waveform peaks, detects VA-API (`/dev/dri/renderD128`), auto-syncs second cameras via onset-envelope cross-correlation, slices B-roll by scene changes + sharpness score, transcribes via Superwhisper / xAI / local Whisper (with graceful VAD-segment fallback if offline/no STT), computes prosody + room tone, runs initial Director + Cinematographer pass, and writes `<project.edl.json>`.
-2. `botcut-engine direct <project.edl.json> [--prompt "..."] [--pacing 0.0..1.0] [--energy 0.0..1.0] [--polish 0.0..1.0] [--look clean|cinema|social]`
-   - Re-runs the Director + Cinematographer pass on the cached analysis (instant for dial tweaks; calls LLM if `--prompt` is given and `XAI_API_KEY` is set) and updates `project.edl.json` in place.
-3. `botcut-engine export <project.edl.json> --out <movie.mp4> [--captions]`
-   - Mixes 32-bit float audio in pure Rust (equal-power crossfades, room-tone seam fill, sidechain music ducking, B-roll bed leveling), applies EBU R128 `loudnorm` + voice polish, renders video via Intel Arc VA-API (`h264_vaapi` on `/dev/dri/renderD128`, with automatic `libx264` fallback), and optionally burns styled `.ass` captions.
-4. `botcut-engine play <project.edl.json>`
-   - Generates a live `mpv` EDL (`edl://`) playlist and launches hardware-accelerated real-time playback directly from source files (zero pre-render).
+**Edit brief** opens a draft for the displayed version. Choose Demo or Update, enter a direction and pick 15, 30, 60 or 90 seconds. **Custom** accepts 3–300 seconds. Cleanup keeps the full take and hides the target. **More options** contains the opening preferences, selection worker, timing review and screen controls. Each version keeps its own unsaved draft during the session.
 
-## `project.edl.json` Schema
+**Create new cut** saves the next numbered version in the same project. Starting from V1 when V2 exists creates V3. The target is approximate. BotCut can stop at a topic change, removal or long pause. Pins and complete statements can run long. The footer tracks the job while the previous preview stays available. When the new preview is ready, check the duration change or the message explaining an identical result.
 
-```json
-{
-  "version": 2,
-  "title": "Untitled Cut",
-  "prompt": "Make a crisp, energetic update",
-  "dials": {
-    "pacing": 0.6,
-    "visual_energy": 0.6,
-    "audio_polish": 0.75,
-    "look": "clean"
-  },
-  "stt_backend": "superwhisper",
-  "music_path": "",
-  "gpu": {
-    "vaapi_device": "/dev/dri/renderD128",
-    "encoder": "h264_vaapi"
-  },
-  "clips": [
-    {
-      "id": 0,
-      "path": "/abs/path/cam_a.mp4",
-      "name": "cam_a.mp4",
-      "role": "main",
-      "duration": 42.5,
-      "width": 1920,
-      "height": 1080,
-      "fps": 30.0,
-      "sync_of": -1,
-      "sync_offset": 0.0,
-      "rms_db": -18.2,
-      "waveform": [0.12, 0.45, 0.88]
-    }
-  ],
-  "broll_beats": [
-    {
-      "id": 0,
-      "clip_id": 2,
-      "start": 1.0,
-      "end": 4.2,
-      "sharpness": 142.5,
-      "thumb": "/abs/path/cache/broll_0.jpg"
-    }
-  ],
-  "lines": [
-    {
-      "id": 0,
-      "beat": "Opening",
-      "clip_id": 0,
-      "start": 1.20,
-      "end": 4.85,
-      "text": "Here is the new version we shipped today.",
-      "keep": true,
-      "take_group": 1,
-      "take_index": 2,
-      "take_count": 2,
-      "energy_db": -16.4,
-      "wpm": 152.0,
-      "delivery": "energetic",
-      "camera_clip_id": 0,
-      "broll_beat_id": -1,
-      "words": [
-        { "text": "Here", "start": 1.20, "end": 1.45, "cut": false }
-      ]
-    }
-  ],
-  "timeline": [
-    {
-      "id": 0,
-      "line_id": 0,
-      "source_clip_id": 0,
-      "audio_clip_id": 0,
-      "source_start": 1.12,
-      "source_end": 4.95,
-      "video_clip_id": 0,
-      "video_start": 1.12,
-      "video_end": 4.95,
-      "kind": "main",
-      "lcut": 0.35,
-      "zoom": 1.0,
-      "timeline_start": 0.0,
-      "timeline_end": 3.83,
-      "label": "Here is the new version we shipped today."
-    }
-  ],
-  "notes": [
-    {
-      "id": 0,
-      "kind": "retake",
-      "line_id": 0,
-      "text": "Picked Take 2 of 2 (higher vocal energy, cleaner delivery)."
-    }
-  ]
-}
+**Switch to** and **Return to** change the saved active version, including the target for edits and export. Switching clears manual undo history. **Transcript** includes omitted lines. Cut, restore or correct words on the active version. Pins, removals and corrected words carry into a new cut.
+
+**Export** shows the version, duration, resolution and caption options. **CC** changes preview only. Choose **Save V… as MP4** to confirm a destination with a version-specific filename. Timed words produce a separate SRT even when burned captions are off. If subtitle saving fails after the MP4 is saved, the video remains available.
+
+## Run from the repository root
+
+Requires Linux, a recent Rust toolchain, GPUI CE build dependencies for Wayland or X11, GStreamer development libraries with MP4, H.264, AAC, WAV and video conversion plugins, Zenity for file and text dialogs, FFmpeg with libx264 and libass, and ffprobe. Tesseract enables opening-frame version checks and private text masking. Masking also uses GNU timeout. On Linux with a VA-API device BotCut attempts hardware decoding for screen analysis at widths of 1920 px or greater and falls back to CPU on failure. A new branch can reuse measurements from another saved cut with the same source identity.
+
+```sh
+v2/bin/build
+v2/bin/run
+v2/bin/run "$HOME/Videos/GigaStream Quick Overview.mp4"
 ```
+
+The desktop creates projects beside the first input. Reopen the resulting `.edl.json` with the same command. Keep the original recordings in place. To use the companion GigaStreamer change, run `v2/bin/install-desktop` after building (adds **BotCut v2** and `~/.local/bin/botcut-v2`) and build GigaStreamer with its GUI feature. Press X on a finished recording or choose **Cut in BotCut**. Omacut remains the fallback when BotCut is unavailable.
+
+## Speech and selection
+
+The desktop and CLI auto mode use a locally cached faster-whisper model. No model download happens during editing. To prepare a fresh installation with uv, the last command below downloads the base model once.
+
+```sh
+uv venv --python 3.12 v2/.venv
+uv pip install --python v2/.venv/bin/python faster-whisper==1.2.1
+v2/.venv/bin/python -c 'from faster_whisper import WhisperModel; WhisperModel("base", device="cpu", compute_type="int8")'
+```
+
+Set `BOTCUT_PYTHON` or `BOTCUT_WHISPER_MODEL` to choose another interpreter or local model directory. Without transcription, speech detection supplies cuts without captions. Silent footage remains editable. A single source can use `--transcript words.json` with Whisper segments containing start, end and text, preferably with timed words. Word boundaries are estimated when only segment times are supplied.
+
+The default selector combines global and localized brightness changes sampled twice a second, spoken action and use-case phrases, brief overlap and duration. It favors recorded results over roadmap language. The opening-frame check looks for a three-part version in the upper left when a reference is supplied. It can miss or misread other layouts. Review claims, private information, cuts and captions before publishing.
+
+Optionally set `BOTCUT_LOCAL_MODEL` to the name of a model on a trusted local OpenAI-compatible server. BotCut uses curl to send the brief and up to 24 candidate transcript lines with durations and screen-change counts to `http://127.0.0.1:11436/v1/chat/completions`. Set `BOTCUT_LOCAL_PORT` to change the port. Only a listed ID may be selected. An invalid response fails that revision. Unset the variable to restore the default selector. The optional Grok timing review uses an explicitly configured XAI_API_KEY.
+
+CLI options include `--stt xai` for hosted transcription of audio, `--stt superwhisper` for the configured external transcriber, and `--cloud-director --prompt TEXT` for sending transcript and instruction text to xAI. A key in the environment alone does not enable either xAI pass.
+
+## Qwen4 and Superwhisper
+
+**Edit brief → More options** offers on-device selection or Qwen4 on Huey, Duey, or either. Auto tries Huey first and retries Duey if the first worker is unavailable. An explicit host stays pinned. The desktop uses the chosen route only when creating a new cut. Opening a saved version never calls the model.
+
+For Qwen4, configure SSH access to the chosen tailnet hosts with known host keys. BotCut uses the GigaMinutes Pi RPC route. It may start the Qwen4 worker via Omarchy and checks the model, provider and loopback URL before sending the brief and candidate transcript lines, IDs, durations and screen-change counts. Audio and video stay on the editing machine for ranking. Only eligible IDs can win. A pinned demonstration, a single eligible line, silent footage and cleanup mode can bypass ranking. The review pane identifies the worker when used. No automatic Grok fallback.
+
+Choose **Superwhisper** before opening a recording, or use Settings for the next import. This selection stays in effect until you change it or restart. Existing cuts reuse their transcript. Superwhisper follows its own processing settings, including sending audio to its provider in Cloud mode. The desktop requests confirmation for cloud or unknown processing and rechecks the route before submitting audio. The Linux integration matches the returned session ID and uses raw speech text. Word timing is approximate. For precise cuts, prefer local Whisper. No global Superwhisper settings are changed.
+
+## Direct a cut
+
+In **Edit brief → More options**, choose **Balanced**, **Action** or **Benefit**. These are preferences. Pins, source order and adjacent conditions can take precedence. **Try all → Create alternatives** starts from the same edit three times. It skips versions with at least 94% matching source coverage relative to the longer cut when the picture choices agree. BotCut opens the first distinct result. Find the others under **Viewing V…**. Canceling before save or losing a worker leaves the original project unchanged.
+
+Qwen4 may propose an opening and up to two later lines from the same recording. BotCut supplies at most 24 candidates, including source IDs, times, motion counts and speech. It checks membership, order and distance before considering the suggestions. Basic text filtering can miss sensitive information. Use the local selector for confidential material. **Grok timing review** is optional and requires `XAI_API_KEY`. It sends the target, shot IDs, durations and screen change counts for up to 80 shots to xAI. It cannot verify spoken claims or judge legibility. Switching and export never trigger a review.
+
+### Screen editing
+
+These controls start off. Changing only screen settings creates a version from the current selection without calling a ranking model. Switch back to undo the whole change.
+
+- **Auto frame** holds a 1.18× crop around consistent localized motion or a supplied pointer track. It skips pins, cover shots and uncertain targets. It smooths the focus position across samples. The recorded cursor itself stays untouched.
+- **Trim waits** shortens long, quiet gaps between words in the same line when the recording also stays still. It keeps speech and picture together. Pins, untimed lines, Superwhisper estimates and silent footage are excluded. Existing pause editing still applies between lines.
+- **Fade in** uses a 120 ms fade from black at joins into shots lasting at least a second. Masking and framing precede the fade. Caption timing and audio stay fixed.
+- **Mask private text** runs local Tesseract on roughly one frame every two seconds, up to 30 per shot. It covers likely email addresses, long numbers and some secret labels with opaque boxes for the whole shot. It uses full frames and hides the cut’s thumbnails. Check every shot before confirming review in Export. Sampling can miss moving or brief text. Audio, captions, SRT, previous cuts, original recordings and local source caches can all contain private information. Share only reviewed deliverables.
+
+## Commands
+
+```sh
+engine=v2/engine/target/release/botcut-engine
+"$engine" ingest recording.mp4 --mode demo --seconds 20 \
+    --brief "Show interview hosts how to switch cameras" \
+    --reference "GigaStreamer v0.8.0" --out demo.edl.json
+"$engine" direct demo.edl.json --replace-shot 0 pickup.mp4
+"$engine" direct demo.edl.json --new-cut --mode demo --seconds 15 --ranker auto
+"$engine" direct demo.edl.json --switch-cut 1
+"$engine" export demo.edl.json --captions --out demo.mp4
+```
+
+For alternatives, use `direct demo.edl.json --new-cut --strategy all` on a demo or update project. The other strategies are `balanced`, `action` and `benefit`. Add `--review-timing` for the hosted check. To keep the selected lines, use `direct demo.edl.json --picture-only --screen frame,waits,fade`. This creates a new version. Supply `--pointer-track samples.json` for the first main source as an array of increasing `[seconds, x, y]` triples with normalized coordinates. Use `--screen redact` for text masking or `--screen off` to clear effects. Masked exports require `--reviewed-masks` after manual review. Use the studio for masked playback.
+
+Use `--stt superwhisper` on ingest and `--ranker local|auto|huey|duey` on ingest or a new cut. CLI direct without `--new-cut` or `--picture-only` edits the current version. `--switch-cut` takes a one-based version number.
+
+CLI ingest defaults to `cleanup` for compatibility. Modes are `demo`, `update` and `cleanup`. Shot indices start at zero. Ingest requires a new project path. Export refuses existing files by default. CLI `--replace` explicitly allows replacing a previous output. Keep originals, project files and exports separate.
+
+## Project contract
+
+- `cut_id` identifies the active version, with V1 assumed for older files. `saved_cuts` stores inactive snapshots without nesting history or copying source media. The top-level `version` remains the file format version.
+- `clips` supplies local sources. `lines` contains stable IDs, source times in seconds, keep decisions and word edits. `story` holds the brief, mode, time target, reference, source identities, pins, per-source silences and screen changes, warnings, thumbnails, poster and caption cues. A configured local model's chosen line is recorded in `story.nominated`.
+- Rust compiles `timeline` entries with source audio and picture ranges plus output times. Preview and export share the cut plan, caption text and timing. GPUI displays GStreamer frames from the referenced video tracks against the mastered WAV clock. Settings → Optimize preview creates 960 px video proxies for fast seeks. Export still uses original files. Check the rendered file for precise framing, transitions and subtitle styling.
+- Each project owns a sibling `.edl.json.cache/` with a writer lock. Source identity combines path, filesystem identity, size and high-resolution modification and change times. A changed fingerprint blocks editing until recovery or reimport. Audio and video render keys depend on the relevant sources and edit decisions. Cached media can be large.
+- The desktop submits the digest of the project it read. An intervening edit invalidates a stale request. A failed revision leaves the previous project on disk. Choose **Recover copy** for a missing preview or changed file metadata. The CLI equivalent is `recover OLD.edl.json NEW.edl.json`. Changed known sources must match dimensions, duration and cached audio. Video content is not hashed. Review the picture before using a recovery, particularly for legacy projects without fingerprints.
+- A landscape demo at least 1920 pixels wide exports at 1920×1080 with the full picture fitted into the frame. Other cuts follow the primary video dimensions, rounded to even pixels. Frame rate is capped at 60 fps. The engine verifies stream lengths and geometry before publishing the staged MP4. SRT is a separate file.
+
+## Playback and jobs
+
+Space plays or pauses. The arrows seek two seconds. M mutes. F cycles Studio, Focus and Clean. J toggles the safe-area guide. Esc exits looping and returns to Studio. Ctrl+O opens a file, Ctrl+E opens export and Ctrl+K shows shortcuts. Use Moments to reopen the drawer in narrow windows.
+
+The header identifies the active cut. The footer reports the current operation, elapsed time, stage, progress when measurable and errors. Details shows the full message. Cancel stops the engine and its local child group before publication. The previous cut stays available while a job runs. Retry reruns the failed request in this session. After a crash, opening the saved project reports an abandoned job. Check the saved version and reissue the action. An interrupted first import needs the original recording.
+
+## Verification
+
+~~~sh
+v2/bin/build
+cargo test --locked --manifest-path v2/engine/Cargo.toml
+cargo test --locked --manifest-path v2/playback/Cargo.toml
+python3 v2/tests/media.py -v
+v2/bin/run demo.edl.json --check
+BOTCUT_CHECK_RUN=yes v2/bin/run demo.edl.json --check
+v2/bin/run demo.edl.json --smoke
+cargo test --manifest-path v2/playback/Cargo.toml long_wait -- --ignored
+BOTCUT_TEST_PROJECT="$PWD/demo.edl.json" cargo test --manifest-path v2/playback/Cargo.toml recut_and_restore -- --ignored --nocapture
+~~~
+
+Media tests use generated clips and a loopback server. The ignored workflow test works on a temporary copy. Use a demo with timed speech. The seek test measures at least 20 seeks with a silent sink. BOTCUT_CHECK_RUN measures the full timeline against the audio clock. The five-second smoke test opens a window and prints frame receipt.

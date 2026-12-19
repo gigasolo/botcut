@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP="$ROOT/app/build/botcut-v2"
-
-if [[ ! -x "$APP" ]]; then
+ROOT="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
+APP="$ROOT/playback/target/debug/botcut-playback"
+export BOTCUT_ENGINE="${BOTCUT_ENGINE:-$ROOT/engine/target/release/botcut-engine}"
+if [[ ! -x "$APP" || ! -x "$BOTCUT_ENGINE" ]]; then
     "$ROOT/bin/build"
 fi
-
 exec "$APP" "$@"

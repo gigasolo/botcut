@@ -65,45 +65,16 @@ fn word_vec(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn word_set(text: &str) -> HashSet<String> {
-    word_vec(text).into_iter().collect()
-}
-
-pub fn jaccard_similarity(a: &str, b: &str) -> f64 {
-    let sa = word_set(a);
-    let sb = word_set(b);
-    if sa.is_empty() && sb.is_empty() {
-        return 1.0;
-    }
-    if sa.is_empty() || sb.is_empty() {
-        return 0.0;
-    }
-    let inter = sa.intersection(&sb).count() as f64;
-    let union = sa.union(&sb).count() as f64;
-    if union <= 0.0 {
-        0.0
-    } else {
-        inter / union
-    }
-}
-
-/// True if `a` and `b` share any 4-token contiguous phrase in order.
-fn shares_four_token_phrase(a: &str, b: &str) -> bool {
-    let va = word_vec(a);
-    let vb = word_vec(b);
-    if va.len() < 4 || vb.len() < 4 {
-        return false;
-    }
-    let mut set: HashSet<[&str; 4]> = HashSet::new();
-    for win in va.windows(4) {
-        set.insert([&win[0], &win[1], &win[2], &win[3]]);
-    }
-    for win in vb.windows(4) {
-        if set.contains(&[win[0].as_str(), win[1].as_str(), win[2].as_str(), win[3].as_str()]) {
-            return true;
-        }
-    }
-    false
+fn same_take(a: &str, b: &str) -> bool {
+    // Similar wording is not evidence that the objects or conditions agree.
+    let core = |t: &str| {
+        word_vec(t)
+            .into_iter()
+            .filter(|w| !is_closed_filler(w))
+            .collect::<Vec<_>>()
+    };
+    let x = core(a);
+    x.len() >= 4 && x == core(b)
 }
 
 /// Closed-class vocal fillers only. Never "like", "so", "you know", or emphasis doubles.
@@ -117,20 +88,31 @@ fn is_closed_filler(norm: &str) -> bool {
 fn is_emphasis_repeat(norm: &str) -> bool {
     matches!(
         norm,
-        "no" | "yes" | "very" | "really" | "so" | "more" | "much" | "never" | "always" | "wait" | "go"
+        "no" | "yes"
+            | "very"
+            | "really"
+            | "so"
+            | "more"
+            | "much"
+            | "never"
+            | "always"
+            | "wait"
+            | "go"
     )
 }
 
 fn is_restart_cue_line(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    lower.contains("let me do that again")
-        || lower.contains("let me try that again")
-        || lower.contains("let me start over")
-        || lower.contains("start that again")
-        || lower.contains("sorry")
-        || lower.contains("take two")
-        || lower.contains("take three")
-        || lower.contains("messed that up")
+    matches!(
+        word_vec(text).join(" ").as_str(),
+        "let me do that again"
+            | "let me try that again"
+            | "let me start over"
+            | "start that again"
+            | "sorry"
+            | "take two"
+            | "take three"
+            | "i messed that up"
+    )
 }
 
 fn is_filler_only_line(line: &Line) -> bool {
@@ -160,26 +142,23 @@ fn has_silence_near(silences: &[(f64, f64)], t: f64, radius: f64) -> bool {
 fn snap_cut_out(silences: &[(f64, f64)], speech_end: f64, desired_air: f64, max_end: f64) -> f64 {
     let target = (speech_end + desired_air).min(max_end);
     for &(s, e) in silences {
-        if s >= speech_end - 0.05 && s <= max_end {
-            // End ~0.15s into silence, clamped before silence ends
-            let snapped = (s + desired_air.min(0.18)).min(e - 0.02).min(max_end);
-            if snapped > speech_end {
-                return snapped;
-            }
+        if s >= speech_end - 0.05 && s <= target && e > speech_end + 0.02 {
+            return target.min(e - 0.02);
         }
     }
     target
 }
 
-fn snap_cut_in(silences: &[(f64, f64)], speech_start: f64, desired_air: f64, min_start: f64) -> f64 {
+fn snap_cut_in(
+    silences: &[(f64, f64)],
+    speech_start: f64,
+    desired_air: f64,
+    min_start: f64,
+) -> f64 {
     let target = (speech_start - desired_air).max(min_start);
-    for &(s, e) in silences {
-        if e <= speech_start + 0.05 && e >= min_start {
-            // Start ~0.10-0.18s before speech returns, clamped inside silence
-            let snapped = (e - desired_air.min(0.14)).max(s + 0.02).max(min_start);
-            if snapped < speech_start {
-                return snapped;
-            }
+    for &(s, e) in silences.iter().rev() {
+        if e <= speech_start + 0.05 && e >= target && s < speech_start - 0.02 {
+            return target.max(s + 0.02);
         }
     }
     target
@@ -371,20 +350,7 @@ fn deterministic_retakes(project: &mut Project) -> Vec<bool> {
                 continue;
             }
             let time_dist = (project.lines[j].start - project.lines[i].end).abs();
-            let wi = word_vec(&project.lines[i].text);
-            let wj = word_vec(&project.lines[j].text);
-            let is_vad_placeholder = project.lines[i].text.starts_with("Speech segment ")
-                && project.lines[j].text.starts_with("Speech segment ");
-            let sim = jaccard_similarity(&project.lines[i].text, &project.lines[j].text);
-            let phrase_match = shares_four_token_phrase(&project.lines[i].text, &project.lines[j].text);
-            let min_words = wi.len().min(wj.len());
-            let near_dup = !is_vad_placeholder
-                && (phrase_match
-                    || (min_words >= 4 && sim >= 0.50)
-                    || (min_words >= 2 && sim >= 0.70));
-            let time_local = time_dist <= 25.0 || is_restart_cue_line(&project.lines[j].text);
-
-            if near_dup && time_local {
+            if time_dist <= 25.0 && same_take(&project.lines[i].text, &project.lines[j].text) {
                 group.push(j);
                 visited[j] = true;
             }
@@ -453,6 +419,9 @@ fn transcript_hash(project: &Project) -> String {
         }
     };
     mix(project.prompt.as_bytes());
+    mix(project.story.mode.as_bytes());
+    mix(project.story.brief.as_bytes());
+    mix(&project.story.limit.to_le_bytes());
     mix(b"|");
     for l in &project.lines {
         mix(&l.id.to_le_bytes());
@@ -523,13 +492,12 @@ fn try_grok_director_pass(
     // Build compact utterance list with engine-proposed numbered cut offers
     let mut transcript_rows = String::new();
     for (idx, l) in project.lines.iter().enumerate() {
-        let gap_after = if idx + 1 < project.lines.len()
-            && project.lines[idx + 1].clip_id == l.clip_id
-        {
-            (project.lines[idx + 1].start - l.end).max(0.0)
-        } else {
-            0.0
-        };
+        let gap_after =
+            if idx + 1 < project.lines.len() && project.lines[idx + 1].clip_id == l.clip_id {
+                (project.lines[idx + 1].start - l.end).max(0.0)
+            } else {
+                0.0
+            };
         transcript_rows.push_str(&format!(
             "[{}] {:.2}-{:.2} (gap after {:.2}s, {:.0} wpm) {}\n",
             l.id, l.start, l.end, gap_after, l.wpm, l.text
@@ -643,7 +611,6 @@ Return ONLY strict JSON matching: {\"keep\":[{\"id\":0,\"reason\":\"clean take\"
 
     let mut kept_ids: HashSet<usize> = HashSet::new();
     let valid_ids: HashSet<usize> = project.lines.iter().map(|l| l.id).collect();
-    let silences = project.silences.clone();
 
     for entry in keep_arr {
         let id = match entry.get_usize("id") {
@@ -653,6 +620,7 @@ Return ONLY strict JSON matching: {\"keep\":[{\"id\":0,\"reason\":\"clean take\"
         kept_ids.insert(id);
 
         if let Some(pos) = project.lines.iter().position(|l| l.id == id) {
+            let silences = project.silences_for(project.lines[pos].clip_id).to_vec();
             let line = &mut project.lines[pos];
             line.keep = true;
             line.cut_reason.clear();
@@ -696,9 +664,9 @@ Return ONLY strict JSON matching: {\"keep\":[{\"id\":0,\"reason\":\"clean take\"
 
     // Apply drops with unique-line guard:
     // Allow dropping retakes, filler-only lines, restart cues, or first/last intro/outro lines.
-    // If the model dropped an interior unique line, keep it unless user gave an explicit prompt.
+    // A note about pacing never authorizes removal of unique interior lines.
     let n = project.lines.len();
-    let has_user_prompt = !project.prompt.trim().is_empty();
+
     for idx in 0..n {
         let id = project.lines[idx].id;
         if kept_ids.contains(&id) {
@@ -708,23 +676,23 @@ Return ONLY strict JSON matching: {\"keep\":[{\"id\":0,\"reason\":\"clean take\"
         let allow_drop = in_retake_group.get(idx).copied().unwrap_or(false)
             || is_filler_only_line(&project.lines[idx])
             || is_restart_cue_line(&project.lines[idx].text)
-            || is_edge
-            || has_user_prompt;
+            || is_edge && project.story.mode != "cleanup";
 
         if allow_drop {
             project.lines[idx].keep = false;
             if project.lines[idx].cut_reason.is_empty() {
-                project.lines[idx].cut_reason = if in_retake_group.get(idx).copied().unwrap_or(false) {
-                    "retake".to_string()
-                } else if is_filler_only_line(&project.lines[idx]) {
-                    "filler".to_string()
-                } else if idx == 0 {
-                    "intro".to_string()
-                } else if idx + 1 == n {
-                    "outro".to_string()
-                } else {
-                    "flub".to_string()
-                };
+                project.lines[idx].cut_reason =
+                    if in_retake_group.get(idx).copied().unwrap_or(false) {
+                        "retake".to_string()
+                    } else if is_filler_only_line(&project.lines[idx]) {
+                        "filler".to_string()
+                    } else if idx == 0 {
+                        "intro".to_string()
+                    } else if idx + 1 == n {
+                        "outro".to_string()
+                    } else {
+                        "flub".to_string()
+                    };
             }
         } else {
             // Unique-line guard: preserve it
@@ -776,8 +744,6 @@ struct RawSpan {
 /// Never calls the network — safe to run instantaneously on every UI toggle or word/line click.
 pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
     let profile = pause_profile(&project.dials.edit_mode);
-    let silences = project.silences.clone();
-
     let kept_indices: Vec<usize> = project
         .lines
         .iter()
@@ -789,10 +755,9 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
     project.source_duration = project
         .clips
         .iter()
-        .find(|c| c.role == "main")
-        .or_else(|| project.clips.first())
+        .filter(|c| c.role == "main")
         .map(|c| c.duration)
-        .unwrap_or(0.0);
+        .sum();
 
     if kept_indices.is_empty() {
         project.timeline.clear();
@@ -811,6 +776,8 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
 
     for &line_idx in &kept_indices {
         let line = &project.lines[line_idx];
+        let silences = project.silences_for(line.clip_id);
+
         let clip_dur = project
             .clip_by_id(line.clip_id)
             .map(|c| c.duration)
@@ -831,6 +798,13 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
                         run_words.clear();
                     }
                 } else {
+                    if let Some(rs) = run_start {
+                        if crate::screen::quiet(project, line, run_end, w.start) {
+                            word_runs.push((rs, run_end + 0.18, run_words.join(" ")));
+                            run_words.clear();
+                            run_start = Some(w.start - 0.12);
+                        }
+                    }
                     if run_start.is_none() {
                         run_start = Some(w.start);
                     }
@@ -848,9 +822,12 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
         }
 
         let is_new_beat = !prev_beat.is_empty() && !line.beat.is_empty() && line.beat != prev_beat;
-        let had_dropped_between = prev_kept_line_idx
-            .map(|pidx| pidx + 1 != line_idx)
-            .unwrap_or(false);
+        let had_dropped_between = line.words.first().is_some_and(|w| w.cut)
+            || prev_kept_line_idx
+                .is_some_and(|idx: usize| project.lines[idx].words.last().is_some_and(|w| w.cut))
+            || prev_kept_line_idx
+                .map(|pidx| pidx + 1 != line_idx)
+                .unwrap_or(false);
 
         for (run_pos, (r_start, r_end, r_text)) in word_runs.into_iter().enumerate() {
             let is_intra_line_cut = run_pos > 0;
@@ -858,10 +835,10 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
             if let Some(last) = spans.last_mut() {
                 if is_intra_line_cut {
                     // Split across a cut filler/restart word inside the same line
-                    let out_edge = (last.end + 0.025).min(r_start - 0.01).min(clip_dur);
+                    let out_edge = last.end.min(clip_dur);
                     last.end = out_edge.max(last.start + 0.05);
                     let last_end = last.end;
-                    let in_edge = (r_start - 0.025).max(last_end + 0.01).max(0.0);
+                    let in_edge = r_start.max(0.0);
                     let end_edge = r_end.min(clip_dur);
                     est_timeline_t += (last_end - last.start).max(0.0);
                     last_cut_timeline_t = est_timeline_t;
@@ -880,7 +857,15 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
                     });
                 } else if last.clip_id != line.clip_id {
                     // Different source clip -> must split
-                    let out_edge = snap_cut_out(&silences, last.end, profile.air_out, clip_dur);
+                    let outgoing = project
+                        .clip_by_id(last.clip_id)
+                        .ok_or("Missing outgoing source")?;
+                    let out_edge = snap_cut_out(
+                        project.silences_for(last.clip_id),
+                        last.end,
+                        profile.air_out,
+                        outgoing.duration,
+                    );
                     last.end = out_edge.max(last.start + 0.05);
                     est_timeline_t += (last.end - last.start).max(0.0);
                     last_cut_timeline_t = est_timeline_t;
@@ -911,14 +896,20 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
 
                     let target_air = profile.air_out + profile.air_in;
                     let savings = (gap - target_air).max(0.0);
-                    let since_last_cut = est_timeline_t + (last.end - last.start) - last_cut_timeline_t;
-                    let cooldown_ok = since_last_cut >= profile.min_cut_gap || gap >= profile.always_cut;
+                    let since_last_cut =
+                        est_timeline_t + (last.end - last.start) - last_cut_timeline_t;
+                    let cooldown_ok =
+                        since_last_cut >= profile.min_cut_gap || gap >= profile.always_cut;
 
-                    let should_cut_pause =
-                        (gap >= profile.always_cut || (gap > threshold && savings >= profile.min_savings))
-                            && cooldown_ok;
+                    let should_cut_pause = (gap >= profile.always_cut
+                        || (gap > threshold && savings >= profile.min_savings))
+                        && cooldown_ok;
 
-                    if had_dropped_between || should_cut_pause {
+                    if had_dropped_between
+                        || should_cut_pause
+                        || prev_kept_line_idx
+                            .is_some_and(|i| project.lines[i].broll_beat_id != line.broll_beat_id)
+                    {
                         // Real cut: snap edges into silence leaving natural air
                         let max_out = (r_start - 0.04).max(last.end);
                         let out_edge = snap_cut_out(&silences, last.end, profile.air_out, max_out);
@@ -926,7 +917,8 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
 
                         let min_in = (last.end + 0.04).min(r_start);
                         let in_edge = snap_cut_in(&silences, r_start, profile.air_in, min_in);
-                        let air_left = (last.end - project.lines[prev_kept_line_idx.unwrap()].end).max(0.0)
+                        let air_left = (last.end - project.lines[prev_kept_line_idx.unwrap()].end)
+                            .max(0.0)
                             + (r_start - in_edge).max(0.0);
                         let removed = (in_edge - last.end).max(0.0);
 
@@ -989,11 +981,78 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
             .clip_by_id(last.clip_id)
             .map(|c| c.duration)
             .unwrap_or(last.end + 0.5);
-        last.end = snap_cut_out(&silences, last.end, profile.air_out, clip_dur);
+        last.end = snap_cut_out(
+            project.silences_for(last.clip_id),
+            last.end,
+            profile.air_out,
+            clip_dur,
+        );
     }
 
-    // 2. Restrained Cinematographer Pass: 2-cam with real L-cuts OR subtle eye-locked 1.08x zoom
-    let motion_on = project.dials.motion != "off" && project.dials.visual_energy > 0.05;
+    // Padded handles must never contain removed speech. Do this after coalescing
+    // so leading, trailing and cross-file edits share the same exclusion rule.
+    let mut excluded = std::collections::HashMap::<usize, Vec<(f64, f64)>>::new();
+    for l in &project.lines {
+        let blocked = excluded.entry(l.clip_id).or_default();
+        if !l.keep {
+            blocked.push((l.start, l.end));
+        } else {
+            blocked.extend(l.words.iter().filter(|w| w.cut).map(|w| (w.start, w.end)));
+        }
+    }
+    for span in &mut spans {
+        let limit = project
+            .clip_by_id(span.clip_id)
+            .ok_or("Missing source clip")?
+            .duration;
+        span.end = span.end.min(limit);
+        let mut first = span.end;
+        let mut last = span.start;
+        for line in project
+            .lines
+            .iter()
+            .filter(|l| span.line_ids.contains(&l.id))
+        {
+            if line.words.is_empty() {
+                first = first.min(line.start);
+                last = last.max(line.end);
+            }
+            for w in line
+                .words
+                .iter()
+                .filter(|w| !w.cut && w.end > span.start && w.start < span.end)
+            {
+                first = first.min(w.start);
+                last = last.max(w.end);
+            }
+        }
+        for &(a, b) in &excluded[&span.clip_id] {
+            if b <= first + 0.001 {
+                span.start = span.start.max(b);
+            }
+            if a >= last - 0.001 {
+                span.end = span.end.min(a);
+            }
+        }
+        if span.line_ids.iter().all(|id| {
+            project.lines.iter().find(|l| l.id == *id).is_some_and(|l| {
+                l.words.is_empty()
+                    && l.delivery != "silent"
+                    && !project.story.untimed.contains(&l.clip_id)
+            })
+        }) {
+            span.start = first;
+            span.end = last.min(limit);
+        }
+        if span.start >= span.end {
+            return Err("A selected range has no playable frames".into());
+        }
+    }
+
+    // 2. Choose the camera and framing once for both preview and output.
+    let motion_on = project.story.mode != "demo"
+        && project.dials.motion != "off"
+        && project.dials.visual_energy > 0.05;
     let span_count = spans.len();
 
     let mut timeline: Vec<TimelineEntry> = Vec::with_capacity(span_count);
@@ -1006,7 +1065,7 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
     let mut zoom_steps = 0usize;
 
     for (s_idx, sp) in spans.into_iter().enumerate() {
-        let dur = (sp.end - sp.start).max(0.08);
+        let dur = sp.end - sp.start;
         let main_clip = project.clip_by_id(sp.clip_id);
         let (eye_x, eye_y) = main_clip
             .map(|c| (c.eye_x, c.eye_y))
@@ -1024,14 +1083,14 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
 
         let is_opening = s_idx == 0;
         let is_closing = s_idx + 1 == span_count && span_count > 1;
-        let is_inter_line_jump = sp.join_kind == "retake"
-            || (sp.join_kind == "pause" && sp.removed_gap >= 0.45);
+        let is_inter_line_jump =
+            sp.join_kind == "retake" || (sp.join_kind == "pause" && sp.removed_gap >= 0.45);
 
         let mut video_clip_id = sp.clip_id;
         let mut video_start = sp.start;
         let mut video_end = sp.end;
         let mut kind = "main".to_string();
-        let mut lcut = 0.0f64;
+        let lcut = 0.0f64;
         let mut zoom = 1.0f64;
         let mut v_eye_x = eye_x;
         let mut v_eye_y = eye_y;
@@ -1055,17 +1114,15 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
                         !on_angle_cam
                     };
                     last_cam_switch_t = timeline_cursor;
-                    // Real L-cut ONLY when >= 0.25s of air remains at join (0.15-0.30s)
-                    if sp.join_kind != "word" && sp.air_before >= 0.25 {
-                        lcut = (sp.air_before * 0.6).clamp(0.15, 0.30);
-                    }
+                    // Cut picture at the reviewed boundary. Extending it would
+                    // expose excluded frames and differ from live playback.
                 }
 
                 if on_angle_cam {
-                    let a_start = (sp.start + angle.sync_offset)
-                        .clamp(0.0, (angle.duration - 0.1).max(0.0));
+                    let a_start =
+                        (sp.start + angle.sync_offset).clamp(0.0, (angle.duration - 0.1).max(0.0));
                     let a_end = (a_start + dur).min(angle.duration);
-                    if a_end - a_start >= 0.1 {
+                    if sp.start + angle.sync_offset >= 0. && a_end - a_start >= dur - 0.001 {
                         video_clip_id = angle.id;
                         video_start = a_start;
                         video_end = a_end;
@@ -1171,7 +1228,10 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
             text: if angle_cuts > 0 {
                 format!("Switched to Cam B on {} beat(s).", angle_cuts)
             } else {
-                format!("Applied {} subtle 1.08× eye-locked zoom step(s).", zoom_steps)
+                format!(
+                    "Applied {} subtle 1.08× eye-locked zoom step(s).",
+                    zoom_steps
+                )
             },
         });
     }
@@ -1187,6 +1247,8 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
     project.cut_count = timeline.len().saturating_sub(1);
     project.timeline = timeline;
     project.notes = notes;
+    crate::story::compile(project)?;
+    crate::screen::frame(project);
     Ok(())
 }
 
@@ -1195,20 +1257,34 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
 /// - Calls `grok-4.7` ONCE per transcript+prompt hash (cached; skipped on local preset toggles).
 /// - Builds the true coalesced timeline via `rebuild_timeline`.
 pub fn direct_project(project: &mut Project) -> Result<(), String> {
+    direct_with_provider(project, false)
+}
+
+pub fn direct_with_provider(project: &mut Project, cloud: bool) -> Result<(), String> {
+    project.story.validate()?;
     let hash = transcript_hash(project);
     let already_directed = !project.director_cache_hash.is_empty()
         && project.director_cache_hash == hash
         && !project.timeline.is_empty();
 
     if !already_directed {
+        let pinned: Vec<_> = project
+            .lines
+            .iter()
+            .filter(|l| {
+                project.story.pinned.contains(&l.id)
+                    || l.broll_beat_id >= 0
+                    || l.cut_reason == "manual"
+                    || l.words.iter().any(|w| w.cut_reason == "manual")
+            })
+            .cloned()
+            .collect();
         let in_retake_group = deterministic_retakes(project);
-        let silences = project.silences.clone();
-
         // Propose acoustically safe filler/restart cut offers per line
         let offers_per_line: Vec<Vec<CutOffer>> = project
             .lines
             .iter()
-            .map(|l| propose_cut_offers(l, &silences))
+            .map(|l| propose_cut_offers(l, project.silences_for(l.clip_id)))
             .collect();
 
         // Apply deterministic cut offers by default (model can refine/override)
@@ -1227,8 +1303,17 @@ pub fn direct_project(project: &mut Project) -> Result<(), String> {
             }
         }
 
-        // Single Grok 4.7 pass (if XAI_API_KEY is set; deterministic fallback otherwise)
-        let _used_llm = try_grok_director_pass(project, &offers_per_line, &in_retake_group);
+        if cloud && !try_grok_director_pass(project, &offers_per_line, &in_retake_group) {
+            return Err(
+                "Director unavailable or invalid response. Your previous cut is unchanged.".into(),
+            );
+        }
+        for old in &pinned {
+            if let Some(cur) = project.lines.iter_mut().find(|l| l.id == old.id) {
+                *cur = old.clone();
+            }
+        }
+        crate::story::select(project)?;
         project.director_cache_hash = hash;
     }
 
@@ -1305,7 +1390,12 @@ mod tests {
         // Line 2 has a 2.2s dead pause after line 1 -> MUST cut into a 2nd span!
         p.lines = vec![
             make_line(0, 1.0, 5.0, "Here is the new version we shipped today."),
-            make_line(1, 5.5, 10.0, "It edits cleanly without chopping natural breaths."),
+            make_line(
+                1,
+                5.5,
+                10.0,
+                "It edits cleanly without chopping natural breaths.",
+            ),
             make_line(2, 12.2, 16.0, "And long dead pauses get tightened cleanly."),
         ];
 
@@ -1390,5 +1480,223 @@ mod tests {
         let angle = p.timeline.iter().find(|t| t.kind == "angle");
         assert!(angle.is_some(), "Expected 2-cam switch after >=8s hold");
         assert!(angle.unwrap().lcut <= 0.30);
+    }
+
+    #[test]
+    fn kept_tail_cannot_reintroduce_omitted_material() {
+        let mut p = Project::default();
+        p.clips.push(base_clip());
+        p.silences = vec![
+            (0.18, 0.46),
+            (0.98, 1.3),
+            (2., 2.34),
+            (3.56, 3.86),
+            (12., 13.),
+        ];
+        let mut before = make_line(0, 0.46, 3.56, "Remove this introduction entirely.");
+        before.keep = false;
+        p.lines = vec![before, make_line(1, 3.86, 5.18, "Keep only this line.")];
+        rebuild_timeline(&mut p).unwrap();
+        assert!(
+            (p.timeline[0].source_start - 3.68).abs() < 0.0001 && p.timeline[0].source_end <= 5.40
+        );
+        assert!(p.story.cues.iter().all(|c| !c.text.contains("Remove")));
+    }
+
+    #[test]
+    fn longer_brief_grows_a_passage_around_the_action() {
+        let mut p = Project::default();
+        let mut clip = base_clip();
+        clip.duration = 130.;
+        p.clips.push(clip);
+        p.story.mode = "demo".into();
+        p.story.limit = 30;
+        p.story.changes.insert(0, vec![52., 53., 54.]);
+        p.lines = [
+            "Start with a sales report.",
+            "Select the date range.",
+            "Choose the current fiscal year.",
+            "Check the totals for this year.",
+            "Read the summary.",
+            "Click export for the sales report.",
+            "The completed file appears here.",
+            "Review the downloaded data.",
+            "Send the report to the team.",
+            "The team can review the report.",
+            "A copy is available for later.",
+            "Thanks for watching.",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, text)| make_line(id, id as f64 * 10., id as f64 * 10. + 9.8, text))
+        .collect();
+        direct_project(&mut p).unwrap();
+        let short = p.timeline.last().unwrap().timeline_end;
+        p.story.limit = 90;
+        direct_project(&mut p).unwrap();
+        let long = p.timeline.last().unwrap().timeline_end;
+        assert!(
+            short <= 30. && long > 70. && long <= 90.,
+            "short {short} long {long}"
+        );
+        assert!(p.lines[5].keep && !p.lines[11].keep);
+        p.story.pinned = vec![5, 7];
+        p.lines[7].keep = false;
+        p.director_cache_hash.clear();
+        direct_project(&mut p).unwrap();
+        assert_eq!(p.timeline[0].line_id, 5);
+        assert!(!p.lines[7].keep);
+    }
+
+    #[test]
+    fn explicit_ranges_have_no_implicit_handles() {
+        let mut p = Project::default();
+        let mut clip = base_clip();
+        clip.duration = 238.;
+        p.clips.push(clip);
+        p.silences = vec![(0., 0.46), (3., 4.), (87.3, 89.36), (105.9, 106.3)];
+        p.lines = vec![
+            make_line(0, 82.8, 87.2, "First"),
+            make_line(1, 98.23, 105.33, "Second"),
+        ];
+        for line in &mut p.lines {
+            line.words.clear();
+        }
+        rebuild_timeline(&mut p).unwrap();
+        assert_eq!(p.timeline.len(), 2);
+        assert_eq!(p.timeline[0].source_start, 82.8);
+        assert_eq!(p.timeline[1].source_end, 105.33);
+        assert!((p.timeline[1].timeline_end - 11.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn missing_punctuation_cannot_double_the_target() {
+        let mut p = Project::default();
+        let mut c = base_clip();
+        c.duration = 120.;
+        p.clips.push(c);
+        p.story.mode = "demo".into();
+        p.story.limit = 45;
+        p.lines = (0..20)
+            .map(|i| {
+                make_line(
+                    i,
+                    i as f64 * 5.,
+                    i as f64 * 5. + 4.9,
+                    &format!("The report shows item {i}"),
+                )
+            })
+            .collect();
+        p.story.changes.insert(0, vec![1., 2., 3.]);
+        direct_project(&mut p).unwrap();
+        assert!(p.timeline.last().unwrap().timeline_end <= 45.1);
+    }
+
+    #[test]
+    fn quiet_wait_needs_silence_and_no_interaction() {
+        let mut p = Project::default();
+        p.clips.push(base_clip());
+        p.story.mode = "demo".into();
+        p.story.screen.waits = true;
+        p.story.changes.insert(0, vec![]);
+        p.lines = vec![make_line(0, 1., 7., "Upload complete.")];
+        p.lines[0].words[0].end = 2.;
+        p.lines[0].words[1].start = 6.;
+        rebuild_timeline(&mut p).unwrap();
+        assert_eq!(p.timeline.len(), 1);
+        p.story.silences.insert(0, vec![(2., 6.)]);
+        rebuild_timeline(&mut p).unwrap();
+        assert_eq!(p.timeline.len(), 2);
+        assert_eq!(p.story.cues.len(), 2);
+        assert!(p.timeline[1].timeline_end < 3.);
+        p.story.pinned.push(0);
+        rebuild_timeline(&mut p).unwrap();
+        assert_eq!(p.timeline.len(), 1);
+        p.story.pinned.clear();
+        p.story.activity.insert(0, vec![[3., 0.3, 0.4]]);
+        rebuild_timeline(&mut p).unwrap();
+        assert_eq!(p.timeline.len(), 1);
+    }
+
+    #[test]
+    fn pins_keep_later_conditions_but_never_restore_manual_removals() {
+        let mut p = Project::default();
+        p.clips.push(base_clip());
+        p.story.mode = "demo".into();
+        p.story.limit = 3;
+        p.story.pinned.push(0);
+        p.lines = vec![
+            make_line(0, 1., 5., "You can share the link."),
+            make_line(1, 5.1, 8., "Only when your admin approves."),
+            make_line(2, 8.1, 10., "Except for shared folders."),
+        ];
+        p.lines[2].keep = false;
+        p.lines[2].cut_reason = "manual".into();
+        direct_project(&mut p).unwrap();
+        assert!(p.lines[0].keep && p.lines[1].keep && !p.lines[2].keep);
+    }
+
+    #[test]
+    fn parallel_phrasing_is_not_a_retake() {
+        let mut p = Project::default();
+        p.clips.push(base_clip());
+        p.lines = vec![
+            make_line(0, 1., 4., "I got one of the first personal computers."),
+            make_line(1, 4.5, 7., "I got one of the first cell phones."),
+            make_line(2, 8., 10., "I got one of the first internet connections."),
+            make_line(3, 11., 13., "You can change it later."),
+            make_line(4, 14., 16., "You can not change it later."),
+        ];
+        direct_project(&mut p).unwrap();
+        assert!(p.lines.iter().all(|l| l.keep));
+    }
+
+    #[test]
+    fn demo_keeps_context_and_respects_pins_after_reselection() {
+        let mut p = Project::default();
+        p.clips.push(base_clip());
+        p.story.mode = "demo".into();
+        p.story.limit = 15;
+        p.story.changes.insert(0, vec![6., 7., 8.]);
+        p.lines = vec![
+            make_line(0, 0., 3., "Welcome back to another tutorial."),
+            make_line(1, 5., 9., "Click to export a report."),
+            make_line(2, 11., 14., "Only if your plan includes export."),
+            make_line(3, 16., 20., "We might add charts next year."),
+        ];
+        direct_project(&mut p).unwrap();
+        assert_eq!(
+            p.lines.iter().map(|l| l.keep).collect::<Vec<_>>(),
+            [false, true, true, false]
+        );
+        p.lines[1].words[0].text = "Tap".into();
+        p.lines[2].keep = false;
+        p.story.pinned = vec![1, 2];
+        p.story.mode = "cleanup".into();
+        direct_project(&mut p).unwrap();
+        assert_eq!(p.lines[1].words[0].text, "Tap");
+        assert!(!p.lines[2].keep);
+    }
+
+    #[test]
+    fn file_join_uses_outgoing_bounds_and_separate_silence_maps() {
+        let mut p = Project::default();
+        let mut a = base_clip();
+        a.duration = 5.184;
+        let mut b = base_clip();
+        b.id = 1;
+        b.duration = 7.488;
+        p.clips = vec![a, b];
+        p.story.silences.insert(0, vec![(0., 0.4)]);
+        p.story.silences.insert(1, vec![(0., 1.55)]);
+        p.lines = vec![
+            make_line(0, 1., 5.18, "First scene."),
+            make_line(1, 1.6, 6.8, "Next scene."),
+        ];
+        p.lines[1].clip_id = 1;
+        rebuild_timeline(&mut p).unwrap();
+        assert!(p.timeline[0].source_end <= 5.184);
+        assert!(p.timeline[1].source_start >= 1.42);
+        assert!((p.source_duration - 12.672).abs() < 0.0001);
     }
 }

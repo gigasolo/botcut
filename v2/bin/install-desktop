@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Per-user launcher. Keep the original v1 installation and MIME defaults intact.
+set -euo pipefail
+ROOT="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+app="$data/applications"
+icons="$data/icons/hicolor/scalable/apps"
+launcher="$HOME/.local/bin/botcut-v2"
+mkdir -p "$app" "$icons" "$(dirname "$launcher")"
+if [[ -e "$launcher" || -L "$launcher" ]]; then
+    [[ "$(realpath "$launcher")" == "$ROOT/bin/run" ]] || { echo "Another launcher exists at $launcher" >&2; exit 1; }
+else
+    ln -s "$ROOT/bin/run" "$launcher"
+fi
+install -m644 "$ROOT/desktop/botcut-v2.svg" "$icons/botcut-v2.svg"
+tmp="$(mktemp -d)"
+trap 'rm -f "$tmp/botcut-v2.desktop"; rmdir "$tmp"' EXIT
+cat > "$tmp/botcut-v2.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=BotCut v2
+GenericName=Video Editor
+Comment=Make short product demos and marketing videos
+Icon=botcut-v2
+Exec="$launcher" -- %F
+StartupWMClass=botcut-v2
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+Keywords=Video;Recording;Demo;GigaStreamer;Edit;
+MimeType=video/mp4;video/quicktime;video/webm;video/x-matroska;
+EOF
+if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$tmp/botcut-v2.desktop"; fi
+install -m644 "$tmp/botcut-v2.desktop" "$app/botcut-v2.desktop"
+if command -v update-desktop-database >/dev/null; then update-desktop-database "$app"; fi
+echo "Installed $app/botcut-v2.desktop"

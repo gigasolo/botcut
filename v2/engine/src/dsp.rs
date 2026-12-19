@@ -83,8 +83,8 @@ fn read_u32_le(b: &[u8], off: usize) -> u32 {
 
 /// Read WAV (PCM16, PCM24, PCM32, IEEE Float32, or WAVE_FORMAT_EXTENSIBLE) into f32 AudioBuffer.
 pub fn read_wav_f32(path: &Path) -> Result<AudioBuffer, String> {
-    let data = fs::read(path)
-        .map_err(|e| format!("Failed to read WAV {}: {}", path.display(), e))?;
+    let data =
+        fs::read(path).map_err(|e| format!("Failed to read WAV {}: {}", path.display(), e))?;
     if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
         return Err(format!("Invalid RIFF/WAVE header in {}", path.display()));
     }
@@ -346,10 +346,7 @@ pub fn detect_speech_segments(buf: &AudioBuffer) -> SpeechAnalysis {
     }
 
     // Drop tiny transient clicks < 0.12s
-    let speech: Vec<(f64, f64)> = bridged
-        .into_iter()
-        .filter(|(s, e)| e - s >= 0.12)
-        .collect();
+    let speech: Vec<(f64, f64)> = bridged.into_iter().filter(|(s, e)| e - s >= 0.12).collect();
 
     // Silences are complement intervals
     let mut silences = Vec::new();
@@ -380,11 +377,7 @@ pub fn detect_speech_segments(buf: &AudioBuffer) -> SpeechAnalysis {
 
 /// Extract the cleanest ambient room-tone bed (stereo f32) of length `target_secs` (e.g. 2.0s)
 /// from detected silences, with graceful fallback if no long silence exists.
-pub fn sample_room_tone(
-    buf: &AudioBuffer,
-    silences: &[(f64, f64)],
-    target_secs: f64,
-) -> Vec<f32> {
+pub fn sample_room_tone(buf: &AudioBuffer, silences: &[(f64, f64)], target_secs: f64) -> Vec<f32> {
     let sr = buf.sample_rate.max(1) as usize;
     let target_frames = ((target_secs * sr as f64).round() as usize).max(sr / 4);
     let stereo = buf.to_stereo();
@@ -605,8 +598,8 @@ pub fn utterance_prosody(
     word_count: usize,
     clip_rms_db: f64,
 ) -> Prosody {
-    let mono = buf.to_mono();
-    let sr = buf.sample_rate.max(1) as f64;
+    let mono = &buf.samples;
+    let sr = buf.sample_rate.max(1) as f64 * buf.channels.max(1) as f64;
     let f0 = ((start * sr).round() as usize).min(mono.len());
     let f1 = ((end * sr).round() as usize).min(mono.len());
 
@@ -709,7 +702,6 @@ pub fn apply_sidechain_ducking(
 /// Pure-Rust 32-bit float timeline audio mixer:
 /// - Equal-power crossfades (15ms tight cuts / 28ms pause joins)
 /// - Real room-tone seam fill blended smoothly across cut boundaries (scaled by `audio_polish`)
-/// - Leveled B-roll ambience bed (0.18x)
 /// - Fast-attack / slow-release sidechain music ducking with crossfaded loop seams
 pub fn mix_timeline(project: &Project, cache_dir: &Path, out_wav: &Path) -> Result<(), String> {
     let sr = 48000u32;
@@ -723,18 +715,13 @@ pub fn mix_timeline(project: &Project, cache_dir: &Path, out_wav: &Path) -> Resu
     // Load cached WAVs for all referenced clips
     let mut clip_audio: HashMap<usize, AudioBuffer> = HashMap::new();
     for clip in &project.clips {
-        let wav_path = cache_dir.join(format!("clip_{}.wav", clip.id));
-        if wav_path.exists() {
-            if let Ok(buf) = read_wav_f32(&wav_path) {
-                clip_audio.insert(clip.id, buf);
-            }
-        } else if !clip.path.is_empty() && Path::new(&clip.path).exists() {
-            if media::decode_wav_48k(Path::new(&clip.path), &wav_path).is_ok() {
-                if let Ok(buf) = read_wav_f32(&wav_path) {
-                    clip_audio.insert(clip.id, buf);
-                }
-            }
+        if !project.timeline.iter().any(|t| t.audio_clip_id == clip.id) {
+            continue;
         }
+        let Some(wav_path) = crate::storage::audio(clip, cache_dir)? else {
+            continue;
+        };
+        clip_audio.insert(clip.id, read_wav_f32(&wav_path)?);
     }
 
     // Sample room-tone bed from main clip
@@ -775,9 +762,10 @@ pub fn mix_timeline(project: &Project, cache_dir: &Path, out_wav: &Path) -> Resu
         let fade_frames = ((sr as f64 * fade_ms).round() as usize).min(seg_frames / 3);
 
         if let Some(buf) = clip_audio.get(&seg.audio_clip_id) {
-            let stereo = buf.to_stereo();
+            let stereo = &buf.samples;
             let src_total = stereo.len() / 2;
-            let src_start = ((seg.source_start * buf.sample_rate as f64).round() as usize).min(src_total);
+            let src_start =
+                ((seg.source_start * buf.sample_rate as f64).round() as usize).min(src_total);
 
             for i in 0..seg_frames {
                 let sf = src_start + i;
@@ -807,37 +795,17 @@ pub fn mix_timeline(project: &Project, cache_dir: &Path, out_wav: &Path) -> Resu
             }
         }
 
-        // B-roll ambience bed at 0.18x when B-roll clip has audio
-        if seg.kind == "broll" && seg.video_clip_id != seg.audio_clip_id {
-            if let Some(bbuf) = clip_audio.get(&seg.video_clip_id) {
-                let bstereo = bbuf.to_stereo();
-                let btotal = bstereo.len() / 2;
-                let bstart = ((seg.video_start * bbuf.sample_rate as f64).round() as usize).min(btotal);
-                let bfade = ((sr as f64 * 0.050).round() as usize).min(seg_frames / 3);
-                for i in 0..seg_frames {
-                    let bf = bstart + i;
-                    if bf >= btotal {
-                        break;
-                    }
-                    let mut g = 0.18f32;
-                    if bfade > 0 && i < bfade {
-                        g *= i as f32 / bfade as f32;
-                    } else if bfade > 0 && i >= seg_frames - bfade {
-                        g *= (seg_frames - 1 - i) as f32 / bfade as f32;
-                    }
-                    let dst = (out_start + i) * 2;
-                    mix[dst] += bstereo[bf * 2] * g;
-                    mix[dst + 1] += bstereo[bf * 2 + 1] * g;
-                }
-            }
-        }
+        // Covers replace the picture only. Never introduce a second microphone.
     }
 
     // Sidechain music ducking if music_path is set
     if !project.music_path.is_empty() && Path::new(&project.music_path).exists() {
-        let music_wav = cache_dir.join("music_48k.wav");
+        let music_wav = cache_dir.join(format!(
+            "music-{}.wav",
+            crate::storage::identity(Path::new(&project.music_path))?
+        ));
         if !music_wav.exists() {
-            let _ = media::decode_wav_48k(Path::new(&project.music_path), &music_wav);
+            media::decode_wav_48k(Path::new(&project.music_path), &music_wav)?;
         }
         if let Ok(mbuf) = read_wav_f32(&music_wav) {
             let mstereo = mbuf.to_stereo();
@@ -905,8 +873,8 @@ mod tests {
         let sr = 48000u32;
         let frames = sr as usize * 5;
         let mut samples = vec![0.001f32; frames * 2]; // low ambient floor
-        // Speech burst 1: 0.5s..1.5s, tiny 0.15s breath gap, burst 2: 1.65s..2.5s (should bridge!)
-        // Silence: 2.5s..5.0s (clean 2.5s room tone)
+                                                      // Speech burst 1: 0.5s..1.5s, tiny 0.15s breath gap, burst 2: 1.65s..2.5s (should bridge!)
+                                                      // Silence: 2.5s..5.0s (clean 2.5s room tone)
         for i in 0..frames {
             let t = i as f64 / sr as f64;
             let amp = if (0.5..1.5).contains(&t) || (1.65..2.5).contains(&t) {
@@ -932,7 +900,10 @@ mod tests {
         let rt = sample_room_tone(&buf, &vad.silences, 2.0);
         assert_eq!(rt.len(), sr as usize * 2 * 2);
         let rt_peak = rt.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
-        assert!(rt_peak < 0.01, "room tone should come from silence, not speech");
+        assert!(
+            rt_peak < 0.01,
+            "room tone should come from silence, not speech"
+        );
     }
 
     #[test]

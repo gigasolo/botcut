@@ -1,5 +1,5 @@
 use crate::dsp;
-use crate::edl::{Project, TimelineEntry};
+use crate::edl::Project;
 use crate::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,7 +26,11 @@ fn fnv1a_hex(data: &str) -> String {
     format!("{:016x}", h)
 }
 
-fn master_audio(mixed_wav: &Path, mastered_wav: &Path, audio_polish: f64) -> Result<(), String> {
+pub fn master_audio(
+    mixed_wav: &Path,
+    mastered_wav: &Path,
+    audio_polish: f64,
+) -> Result<(), String> {
     let polish = audio_polish.clamp(0.0, 1.0);
     let pre_chain = if polish > 0.05 {
         let ratio = 1.5 + 2.0 * polish;
@@ -39,7 +43,10 @@ fn master_audio(mixed_wav: &Path, mastered_wav: &Path, audio_polish: f64) -> Res
     };
 
     // Pass 1: measure loudnorm stats
-    let pass1_filter = format!("{},loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json", pre_chain);
+    let pass1_filter = format!(
+        "{},loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json",
+        pre_chain
+    );
     let p1 = Command::new("ffmpeg")
         .args(["-hide_banner", "-i"])
         .arg(mixed_wav)
@@ -75,7 +82,16 @@ fn master_audio(mixed_wav: &Path, mastered_wav: &Path, audio_polish: f64) -> Res
     let p2 = Command::new("ffmpeg")
         .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(mixed_wav)
-        .args(["-af", &pass2_filter, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le"])
+        .args([
+            "-af",
+            &pass2_filter,
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+        ])
         .arg(mastered_wav)
         .output()
         .map_err(|e| format!("ffmpeg loudnorm pass 2 failed: {}", e))?;
@@ -111,58 +127,22 @@ fn build_segment_ass(
 
     let mut events = String::new();
 
-    for seg in &project.timeline {
-        if seg.timeline_end <= span_t_start || seg.timeline_start >= span_t_end {
+    for cue in &project.story.cues {
+        if cue.start >= span_t_end || cue.end <= span_t_start {
             continue;
         }
-        let ids: Vec<usize> = if seg.line_ids.is_empty() {
-            vec![seg.line_id]
-        } else {
-            seg.line_ids.clone()
-        };
-
-        for lid in ids {
-            let line = match project.lines.iter().find(|l| l.id == lid) {
-                Some(l) => l,
-                None => continue,
-            };
-            let kept_words: Vec<_> = line
-                .words
-                .iter()
-                .filter(|w| !w.cut && w.end >= seg.source_start - 0.05 && w.start <= seg.source_end + 0.05)
-                .collect();
-
-            if kept_words.is_empty() {
-                continue;
-            }
-            for chunk in kept_words.chunks(5) {
-                let first = chunk.first().unwrap();
-                let last = chunk.last().unwrap();
-                let abs_t0 = (seg.timeline_start + (first.start - seg.source_start))
-                    .clamp(seg.timeline_start, seg.timeline_end);
-                let abs_t1 = (seg.timeline_start + (last.end - seg.source_start))
-                    .clamp(abs_t0 + 0.15, seg.timeline_end);
-
-                if abs_t1 <= span_t_start || abs_t0 >= span_t_end {
-                    continue;
-                }
-                let rel_t0 = (abs_t0 - span_t_start).clamp(0.0, span_dur);
-                let rel_t1 = (abs_t1 - span_t_start).clamp(rel_t0 + 0.10, span_dur);
-                let text: String = chunk
-                    .iter()
-                    .map(|w| w.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                events.push_str(&format!(
-                    "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
-                    format_ass_time(rel_t0),
-                    format_ass_time(rel_t1),
-                    text
-                ));
-            }
+        let start = (cue.start - span_t_start).clamp(0., span_dur);
+        let end = (cue.end - span_t_start).clamp(0., span_dur);
+        let text = cue.text.replace(['{', '}', '\\', '\n', '\r'], " ");
+        if end > start {
+            events.push_str(&format!(
+                "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
+                format_ass_time(start),
+                format_ass_time(end),
+                text
+            ));
         }
     }
-
     if events.is_empty() {
         return None;
     }
@@ -178,10 +158,13 @@ fn build_segment_ass(
 
 #[derive(Debug, Clone)]
 struct VideoRenderJob {
+    masks: Vec<[u32; 4]>,
+    fade: bool,
     index: usize,
     src_path: PathBuf,
     video_start: f64,
     dur: f64,
+    frames: usize,
     zoom: f64,
     eye_x: f64,
     eye_y: f64,
@@ -202,38 +185,26 @@ fn build_video_jobs(
     let n = project.timeline.len();
     let mut jobs = Vec::with_capacity(n);
 
-    // Compute real L-cut picture offsets:
-    // If segment i+1 has lcut > 0.01 (bounded 0.15-0.30s across leftover air),
-    // segment i's picture extends by +lcut while segment i+1's audio starts,
-    // and segment i+1's picture starts lcut later. Total picture duration stays exact.
-    let mut lcut_in = vec![0.0f64; n];
-    let mut lcut_out = vec![0.0f64; n];
-
-    for i in 1..n {
-        let seg = &project.timeline[i];
-        let prev = &project.timeline[i - 1];
-        if seg.lcut > 0.01 && seg.video_clip_id != prev.video_clip_id {
-            let prev_dur = (prev.timeline_end - prev.timeline_start).max(0.05);
-            let cur_dur = (seg.timeline_end - seg.timeline_start).max(0.05);
-            let max_shift = (cur_dur * 0.35).min(prev_dur * 0.35).min(0.30);
-            let shift = seg.lcut.min(max_shift);
-            if shift >= 0.08 {
-                lcut_out[i - 1] = shift;
-                lcut_in[i] = shift;
-            }
-        }
-    }
-
+    // Round cumulative boundaries once, never each duration independently.
+    let mut cursor = 0;
     for (idx, seg) in project.timeline.iter().enumerate() {
         let vclip = project
             .clip_by_id(seg.video_clip_id)
             .ok_or_else(|| format!("Missing video clip id {}", seg.video_clip_id))?;
 
-        let base_dur = (seg.timeline_end - seg.timeline_start).max(0.05);
-        let v_start = (seg.video_start + lcut_in[idx]).max(0.0);
-        let v_dur = (base_dur - lcut_in[idx] + lcut_out[idx]).max(0.05);
-        let span_t_start = seg.timeline_start + lcut_in[idx];
-        let span_t_end = span_t_start + v_dur;
+        let end_frame = (seg.timeline_end * target_fps).round() as usize;
+        let frames = end_frame.saturating_sub(cursor);
+        if frames == 0 {
+            continue;
+        }
+        cursor = end_frame;
+        let v_start = seg.video_start;
+        let v_dur = seg.video_end - seg.video_start;
+        if v_start < 0. || seg.video_end > vclip.duration + 0.002 || v_dur <= 0. {
+            return Err("Picture range outside source. Rebuild this cut.".into());
+        }
+        let span_t_start = seg.timeline_start;
+        let span_t_end = seg.timeline_end;
 
         let ass_content = if burn_captions {
             build_segment_ass(project, span_t_start, span_t_end, target_w, target_h)
@@ -254,7 +225,12 @@ fn build_video_jobs(
 
         let key = format!(
             "{}|{}|{:.3}|{:.3}|{}x{}|{:.3}|{:.3}|{:.3}|{:.3}|{}|{}|{}",
-            vclip.path,
+            format!(
+                "pts1-{}-{}-{}",
+                vclip.path,
+                crate::storage::identity(Path::new(&vclip.path))?,
+                frames
+            ),
             mtime,
             v_start,
             v_dur,
@@ -268,7 +244,24 @@ fn build_video_jobs(
             ass_hash,
             encoder
         );
-        let seg_hash = fnv1a_hex(&key);
+        let masks = if project.story.screen.redact {
+            project
+                .story
+                .screen
+                .scans
+                .get(&seg.id)
+                .ok_or("Missing mask scan")?
+                .boxes
+                .clone()
+        } else {
+            vec![]
+        };
+        let fade = project.story.screen.fade && idx > 0 && v_dur >= 1.;
+        use sha2::{Digest, Sha256};
+        let seg_hash = format!(
+            "{:x}",
+            Sha256::digest(format!("screen-v1|{key}|{masks:?}|{fade}").as_bytes())
+        );
         let out_seg = render_dir.join(format!("span_{}.mp4", seg_hash));
 
         let ass_path = if let Some(ref content) = ass_content {
@@ -283,10 +276,13 @@ fn build_video_jobs(
         };
 
         jobs.push(VideoRenderJob {
+            masks,
+            fade,
             index: idx,
             src_path: PathBuf::from(&vclip.path),
             video_start: v_start,
             dur: v_dur,
+            frames,
             zoom: seg.zoom,
             eye_x: seg.eye_x,
             eye_y: seg.eye_y,
@@ -299,7 +295,36 @@ fn build_video_jobs(
     Ok(jobs)
 }
 
+// Read ffmpeg's measured frame count while a long span is still encoding.
+// Retries (including GPU fallback) advance only past their previous high water mark.
+fn encode(
+    cmd: &mut Command,
+    progress: &mut impl FnMut(usize),
+) -> std::io::Result<std::process::Output> {
+    use std::{
+        io::{BufRead, BufReader},
+        process::Stdio,
+    };
+    let mut child = cmd
+        .args(["-nostdin", "-progress", "pipe:1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().unwrap();
+    let wait = std::thread::spawn(move || child.wait_with_output());
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        if let Some(n) = line
+            .strip_prefix("frame=")
+            .and_then(|s| s.trim().parse().ok())
+        {
+            progress(n)
+        }
+    }
+    wait.join()
+        .map_err(|_| std::io::Error::other("Encoder stopped"))?
+}
 fn render_video_segment(
+    progress: &mut impl FnMut(usize),
     job: &VideoRenderJob,
     target_w: u32,
     target_h: u32,
@@ -315,7 +340,14 @@ fn render_video_segment(
         }
     }
 
-    let mut vf_parts = Vec::new();
+    let mut vf_parts = vec!["setpts=PTS-STARTPTS".to_string()];
+    for &[x, y, r, b] in &job.masks {
+        vf_parts.push(format!(
+            "drawbox=x=iw*{x}/10000:y=ih*{y}/10000:w=iw*{}/10000:h=ih*{}/10000:color=black:t=fill",
+            r - x,
+            b - y
+        ));
+    }
     // Eye-locked zoom crop: keeps (eye_x, eye_y) anchored at the exact same screen coordinate
     if job.zoom > 1.001 {
         let ex = job.eye_x.clamp(0.15, 0.85);
@@ -330,32 +362,83 @@ fn render_video_segment(
         ));
     }
     vf_parts.push(format!(
-        "scale={}:{}:force_original_aspect_ratio=increase,crop={}:{}",
+        "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1",
         target_w, target_h, target_w, target_h
     ));
     vf_parts.push(look_filter(look).to_string());
-    if let Some(ref ass_p) = job.ass_path {
-        let ass_esc = ass_p
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace(':', "\\:");
-        vf_parts.push(format!("ass={}", ass_esc));
+    if job.fade {
+        vf_parts.push("fade=t=in:st=0:d=0.12".into())
     }
-    vf_parts.push(format!("fps={:.3}", target_fps.clamp(24.0, 60.0)));
+    if let Some(ref ass_p) = job.ass_path {
+        // Only expose a generated basename to the FFmpeg filter parser.
+        vf_parts.push(format!(
+            "ass={}",
+            ass_p.file_name().unwrap().to_string_lossy()
+        ));
+    }
+    vf_parts.push(format!(
+        "fps={target_fps:.3},tpad=stop_mode=clone:stop_duration=0.2,trim=end_frame={}",
+        job.frames
+    ));
     let base_vf = vf_parts.join(",");
 
     let tmp_seg = job.out_seg.with_extension("tmp.mp4");
 
     if use_vaapi && !vaapi_device.is_empty() {
         let vaapi_vf = format!("{},format=nv12,hwupload", base_vf);
-        let res = Command::new("ffmpeg")
+        let res = encode(
+            Command::new("ffmpeg")
+                .current_dir(job.out_seg.parent().unwrap())
+                .args([
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-vaapi_device",
+                    vaapi_device,
+                    "-ss",
+                    &format!("{:.3}", job.video_start.max(0.0)),
+                    "-t",
+                    &format!("{:.3}", job.dur.max(0.05)),
+                    "-i",
+                ])
+                .arg(&job.src_path)
+                .args([
+                    "-map",
+                    "0:V:0",
+                    "-an",
+                    "-vf",
+                    &vaapi_vf,
+                    "-c:v",
+                    "h264_vaapi",
+                    "-qp",
+                    "20",
+                    "-movflags",
+                    "+faststart",
+                ])
+                .arg(&tmp_seg),
+            progress,
+        );
+
+        if let Ok(o) = res {
+            if o.status.success() {
+                fs::rename(&tmp_seg, &job.out_seg).map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+        }
+        eprintln!("[export] VA-API segment render failed, falling back to libx264");
+    }
+
+    let sw = encode(
+        Command::new("ffmpeg")
+            .current_dir(job.out_seg.parent().unwrap())
             .args([
                 "-y",
                 "-hide_banner",
                 "-loglevel",
                 "error",
-                "-vaapi_device",
-                vaapi_device,
+                "-threads",
+                "4",
                 "-ss",
                 &format!("{:.3}", job.video_start.max(0.0)),
                 "-t",
@@ -364,59 +447,30 @@ fn render_video_segment(
             ])
             .arg(&job.src_path)
             .args([
+                "-map",
+                "0:V:0",
                 "-an",
                 "-vf",
-                &vaapi_vf,
+                &base_vf,
                 "-c:v",
-                "h264_vaapi",
-                "-qp",
-                "20",
+                "libx264",
+                "-threads",
+                "4",
+                "-g",
+                "30",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "19",
+                "-pix_fmt",
+                "yuv420p",
                 "-movflags",
                 "+faststart",
             ])
-            .arg(&tmp_seg)
-            .output();
-
-        if let Ok(o) = res {
-            if o.status.success() {
-                let _ = fs::rename(&tmp_seg, &job.out_seg);
-                return Ok(());
-            }
-        }
-        eprintln!("[export] VA-API segment render failed, falling back to libx264");
-    }
-
-    let sw = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-ss",
-            &format!("{:.3}", job.video_start.max(0.0)),
-            "-t",
-            &format!("{:.3}", job.dur.max(0.05)),
-            "-i",
-        ])
-        .arg(&job.src_path)
-        .args([
-            "-an",
-            "-vf",
-            &base_vf,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "fast",
-            "-crf",
-            "19",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-        ])
-        .arg(&tmp_seg)
-        .output()
-        .map_err(|e| format!("ffmpeg video segment render failed: {}", e))?;
+            .arg(&tmp_seg),
+        progress,
+    )
+    .map_err(|e| format!("ffmpeg video segment render failed: {}", e))?;
 
     if !sw.status.success() {
         let _ = fs::remove_file(&tmp_seg);
@@ -425,31 +479,55 @@ fn render_video_segment(
             String::from_utf8_lossy(&sw.stderr).trim()
         ));
     }
-    let _ = fs::rename(&tmp_seg, &job.out_seg);
+    fs::rename(&tmp_seg, &job.out_seg).map_err(|e| e.to_string())?;
     Ok(())
 }
 
 pub fn export_project(
     project: &Project,
-    project_dir: &Path,
+    cache_dir: &Path,
     out_mp4: &Path,
     burn_captions: bool,
+    replace: bool,
 ) -> Result<(), String> {
     if project.timeline.is_empty() {
         return Err("Timeline is empty — nothing to export.".to_string());
     }
 
-    let cache_dir = project_dir.join("cache");
+    if out_mp4
+        .extension()
+        .is_none_or(|e| !e.eq_ignore_ascii_case("mp4"))
+    {
+        return Err("Choose an MP4 output filename.".into());
+    }
+    if out_mp4.exists() && !replace {
+        return Err("Output exists. Choose another name or use --replace.".into());
+    }
+    let srt = out_mp4.with_extension("srt");
+    if !project.story.cues.is_empty() && srt.exists() && !replace {
+        return Err("Subtitle file already exists. Choose another name.".into());
+    }
+    let dest_dir = out_mp4.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    let stage_dir = std::env::var_os("BOTCUT_STAGE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dest_dir.to_owned());
+    let staged = tempfile::Builder::new()
+        .suffix(".mp4")
+        .tempfile_in(stage_dir)
+        .map_err(|e| e.to_string())?;
+
     let render_dir = cache_dir.join("render");
-    fs::create_dir_all(&render_dir)
-        .map_err(|e| format!("Failed to create render dir: {}", e))?;
+    fs::create_dir_all(&render_dir).map_err(|e| format!("Failed to create render dir: {}", e))?;
 
     // 1. Pure-Rust 32-bit float audio mix
+    crate::events::stage("Mixing audio");
     eprintln!("[export] Mixing 32-bit float audio timeline...");
     let mixed_wav = render_dir.join("mixed.wav");
     dsp::mix_timeline(project, &cache_dir, &mixed_wav)?;
 
     // 2. Two-pass EBU R128 loudnorm + voice polish
+    crate::events::stage("Balancing speech");
     eprintln!("[export] Mastering voice dynamics (EBU R128 -16 LUFS)...");
     let mastered_wav = render_dir.join("mastered.wav");
     master_audio(&mixed_wav, &mastered_wav, project.dials.audio_polish)?;
@@ -461,17 +539,26 @@ pub fn export_project(
         .find(|c| c.role == "main")
         .or_else(|| project.clips.first())
         .ok_or_else(|| "Project has no clips".to_string())?;
-    let target_w = main_clip.width.max(320);
-    let target_h = main_clip.height.max(240);
+    let (target_w, target_h) = if project.story.mode == "demo"
+        && main_clip.width >= 1920
+        && main_clip.width >= main_clip.height
+    {
+        (1920, 1080)
+    } else {
+        (
+            main_clip.width.next_multiple_of(2),
+            main_clip.height.next_multiple_of(2),
+        )
+    };
     let target_fps = if main_clip.fps > 1.0 {
-        main_clip.fps
+        main_clip.fps.min(60.)
     } else {
         30.0
     };
     let use_vaapi = project.gpu.encoder == "h264_vaapi" && !project.gpu.vaapi_device.is_empty();
     let encoder_label = if use_vaapi { "h264_vaapi" } else { "libx264" };
 
-    // 4. Build video render jobs (with real L-cuts, eye-locked zoom, single-pass captions, cache keys)
+    // 4. Build video render jobs (with hard picture cuts and shared cues)
     let jobs = build_video_jobs(
         project,
         &render_dir,
@@ -484,14 +571,28 @@ pub fn export_project(
     let total_jobs = jobs.len();
 
     // 5. Render uncached segments with bounded concurrency (2 for VA-API, up to 4 for CPU)
-    let max_workers = if use_vaapi { 2 } else { 4 }.min(total_jobs.max(1));
+    if jobs.is_empty() {
+        return Err("No complete frames selected".into());
+    }
+    let max_workers = if main_clip.width > 2400 {
+        1
+    } else if use_vaapi {
+        2
+    } else {
+        4
+    }
+    .min(total_jobs.max(1));
     let queue = Arc::new(Mutex::new(jobs.clone()));
     let err_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let look = project.dials.look.clone();
     let vaapi_dev = project.gpu.vaapi_device.clone();
 
+    let completed = Arc::new(Mutex::new(0usize));
+    let total_frames = jobs.iter().map(|j| j.frames).sum::<usize>();
+    crate::events::emit("render", "Rendering video", 0, total_frames);
     let mut handles = Vec::with_capacity(max_workers);
     for _ in 0..max_workers {
+        let completed = completed.clone();
         let q = Arc::clone(&queue);
         let e_slot = Arc::clone(&err_slot);
         let look_c = look.clone();
@@ -533,7 +634,19 @@ pub fn export_project(
                     job.zoom
                 );
             }
+            let mut reported = 0;
+            let mut progress = |n: usize| {
+                let current = n.min(job.frames);
+                if current <= reported {
+                    return;
+                }
+                let mut count = completed.lock().unwrap();
+                *count += current - reported;
+                reported = current;
+                crate::events::emit("render", "Rendering frames", *count, total_frames);
+            };
             if let Err(err) = render_video_segment(
+                &mut progress,
                 &job,
                 target_w,
                 target_h,
@@ -548,11 +661,12 @@ pub fn export_project(
                 }
                 break;
             }
+            progress(job.frames);
         }));
     }
 
     for h in handles {
-        let _ = h.join();
+        h.join().map_err(|_| "Renderer stopped unexpectedly")?;
     }
     if let Some(err) = err_slot.lock().unwrap().take() {
         return Err(err);
@@ -575,6 +689,7 @@ pub fn export_project(
         }
     }
 
+    crate::events::stage("Combining picture and sound");
     eprintln!("[export] Muxing final MP4 (stream copy)...");
     let mux = Command::new("ffmpeg")
         .args([
@@ -596,17 +711,22 @@ pub fn export_project(
             "0:v:0",
             "-map",
             "1:a:0",
+            "-map_metadata",
+            "-1",
+            "-write_tmcd",
+            "0",
             "-c:v",
             "copy",
             "-c:a",
             "aac",
             "-b:a",
             "192k",
-            "-shortest",
+            "-t",
+            &format!("{:.6}", project.timeline.last().unwrap().timeline_end),
             "-movflags",
             "+faststart",
         ])
-        .arg(out_mp4)
+        .arg(staged.path())
         .output()
         .map_err(|e| format!("ffmpeg final mux failed: {}", e))?;
 
@@ -617,10 +737,52 @@ pub fn export_project(
         ));
     }
 
-    eprintln!("[export] Done -> {}", out_mp4.display());
+    crate::events::stage("Checking audio and video");
+    let probe = crate::media::probe(staged.path())?;
+    let expected = project.timeline.last().unwrap().timeline_end;
+    if !probe.has_audio
+        || probe
+            .audio_duration
+            .is_none_or(|duration| (duration - expected).abs() > 0.025)
+        || probe.width != target_w
+        || probe.height != target_h
+        || (probe.duration - expected).abs() > 0.5 / target_fps + 0.004
+    {
+        return Err(format!("Export verification failed. Expected {expected:.3}s, got {:.3}s video and {:.3}s audio.",probe.duration,probe.audio_duration.unwrap_or_default()));
+    }
+    crate::storage::check_sources(&mut project.clone())?;
+    staged.as_file().sync_all().map_err(|e| e.to_string())?;
+    crate::storage::check_sources(&mut project.clone())?;
+    crate::events::publish("Saving MP4")?;
+    if replace {
+        staged.persist(out_mp4)
+    } else {
+        staged.persist_noclobber(out_mp4)
+    }
+    .map_err(|e| e.to_string())?;
+    if !project.story.cues.is_empty() {
+        fn stamp(t: f64) -> String {
+            let ms = (t * 1000.).round() as u64;
+            format!(
+                "{:02}:{:02}:{:02},{:03}",
+                ms / 3600000,
+                ms / 60000 % 60,
+                ms / 1000 % 60,
+                ms % 1000
+            )
+        }
+        let mut captions = String::new();
+        for (i, c) in project.story.cues.iter().enumerate() {
+            captions.push_str(&format!(
+                "{}\n{} --> {}\n{}\n\n",
+                i + 1,
+                stamp(c.start),
+                stamp(c.end),
+                c.text
+            ));
+        }
+        crate::storage::publish(&srt, captions.as_bytes(), replace)
+            .map_err(|e| format!("MP4 saved. Subtitle save failed. {e}"))?;
+    }
     Ok(())
 }
-
-// Keep unused import warning away if TimelineEntry isn't referenced directly
-#[allow(dead_code)]
-fn _touch(_: &TimelineEntry) {}

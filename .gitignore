@@ -1,5 +1,4 @@
 /build/
-/v2/app/build/
 /v2/engine/target/
 /local-shots/
 /pkg/
@@ -15,3 +14,6 @@ qrc_*.cpp
 Makefile
 __pycache__/
 *.egg-info/
+
+/v2/playback/target/
+/v2/.venv/

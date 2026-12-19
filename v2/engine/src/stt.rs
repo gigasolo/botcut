@@ -1,9 +1,8 @@
 use crate::edl::Word;
 use crate::json;
 use std::env;
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -46,6 +45,7 @@ pub fn align_text_to_speech(text: &str, speech_segments: &[(f64, f64)]) -> Vec<T
     let total_speech: f64 = speech_segments.iter().map(|(s, e)| (e - s).max(0.05)).sum();
     let mut out = Vec::with_capacity(speech_segments.len());
     let mut word_idx = 0usize;
+    let mut elapsed = 0.;
 
     for (seg_i, &(s, e)) in speech_segments.iter().enumerate() {
         let seg_dur = (e - s).max(0.05);
@@ -53,14 +53,17 @@ pub fn align_text_to_speech(text: &str, speech_segments: &[(f64, f64)]) -> Vec<T
         if remaining_words == 0 {
             break;
         }
-        let take = if seg_i + 1 == speech_segments.len() {
-            remaining_words
+        // Cumulative rounding avoids accumulating a word of drift per pause.
+        elapsed += seg_dur;
+        let boundary = if seg_i + 1 == speech_segments.len() {
+            raw_words.len()
         } else {
-            let frac = seg_dur / total_speech.max(0.05);
-            ((raw_words.len() as f64 * frac).round() as usize)
-                .max(1)
-                .min(remaining_words)
+            (raw_words.len() as f64 * elapsed / total_speech).round() as usize
         };
+        let take = boundary.saturating_sub(word_idx).min(remaining_words);
+        if take == 0 {
+            continue;
+        }
         let chunk = &raw_words[word_idx..word_idx + take];
         word_idx += take;
 
@@ -125,12 +128,22 @@ fn group_words_into_segments(words: Vec<Word>) -> Vec<TranscriptSegment> {
     for w in words {
         if let Some(prev) = cur.last() {
             let gap = w.start - prev.end;
-            let ends_sentence = prev.text.ends_with('.') || prev.text.ends_with('?') || prev.text.ends_with('!');
+            let ends_sentence =
+                prev.text.ends_with('.') || prev.text.ends_with('?') || prev.text.ends_with('!');
             if gap > 0.55 || (ends_sentence && cur.len() >= 10) || cur.len() >= 28 {
                 let s = cur.first().map(|x| x.start).unwrap_or(0.0);
                 let e = cur.last().map(|x| x.end).unwrap_or(s + 0.1);
-                let text = cur.iter().map(|x| x.text.as_str()).collect::<Vec<_>>().join(" ");
-                out.push(TranscriptSegment { start: s, end: e, text, words: cur });
+                let text = cur
+                    .iter()
+                    .map(|x| x.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push(TranscriptSegment {
+                    start: s,
+                    end: e,
+                    text,
+                    words: cur,
+                });
                 cur = Vec::new();
             }
         }
@@ -139,13 +152,22 @@ fn group_words_into_segments(words: Vec<Word>) -> Vec<TranscriptSegment> {
     if !cur.is_empty() {
         let s = cur.first().map(|x| x.start).unwrap_or(0.0);
         let e = cur.last().map(|x| x.end).unwrap_or(s + 0.1);
-        let text = cur.iter().map(|x| x.text.as_str()).collect::<Vec<_>>().join(" ");
-        out.push(TranscriptSegment { start: s, end: e, text, words: cur });
+        let text = cur
+            .iter()
+            .map(|x| x.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.push(TranscriptSegment {
+            start: s,
+            end: e,
+            text,
+            words: cur,
+        });
     }
     out
 }
 
-fn parse_whisper_json(
+pub fn parse_whisper_json(
     raw: &str,
     speech_segments: &[(f64, f64)],
 ) -> Option<Vec<TranscriptSegment>> {
@@ -168,7 +190,13 @@ fn parse_whisper_json(
                     }
                     let s = w.get_f64("start").unwrap_or(0.0);
                     let e = w.get_f64("end").unwrap_or(s + 0.15).max(s + 0.02);
-                    Some(Word { text: t, start: s, end: e, cut: false, cut_reason: String::new() })
+                    Some(Word {
+                        text: t,
+                        start: s,
+                        end: e,
+                        cut: false,
+                        cut_reason: String::new(),
+                    })
                 })
                 .collect();
             if !words.is_empty() {
@@ -276,50 +304,73 @@ fn parse_whisper_json(
     None
 }
 
-fn try_superwhisper(wav_path: &Path, speech_segments: &[(f64, f64)]) -> Option<Vec<TranscriptSegment>> {
-    let mut child = Command::new("superwhisper")
-        .arg("transcribe")
-        .arg(wav_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+fn superwhisper_json(args: &[&std::ffi::OsStr]) -> Option<serde_json::Value> {
+    let out = Command::new("timeout")
+        .arg("--foreground")
+        .args(["-k", "3", "120", "superwhisper"])
+        .args(args)
+        .output()
         .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(25);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    eprintln!("[stt] superwhisper timed out after 25s; falling back");
-                    return None;
-                }
-                thread::sleep(Duration::from_millis(80));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn try_superwhisper(
+    wav_path: &Path,
+    speech_segments: &[(f64, f64)],
+) -> Option<Vec<TranscriptSegment>> {
+    // The Linux CLI queues a job. Never consume an unrelated last dictation.
+    let status = superwhisper_json(&["status".as_ref()])?;
+    if status["phase"] != "idle" {
+        return None;
+    }
+    // Recheck at the boundary. A user may have changed providers while the
+    // input was being decoded. Never silently upgrade offline consent.
+    if let Ok(expected) = std::env::var("BOTCUT_SW_ROUTE") {
+        let current = superwhisper_json(&["models".as_ref(), "show".as_ref()]);
+        let mode = current
+            .as_ref()
+            .and_then(|v| v["processing"].as_str())
+            .unwrap_or("unknown");
+        if expected.is_empty() || (expected != "unknown" && mode != expected) {
+            return None;
+        }
+    }
+    let result = superwhisper_json(&["transcribe".as_ref(), wav_path.as_os_str()])?;
+    if result["ok"] == false {
+        return None;
+    }
+    let Some(id) = result["session_id"].as_u64() else {
+        return parse_whisper_json(&result.to_string(), speech_segments);
+    };
+    let deadline = Instant::now() + Duration::from_secs(600);
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(500));
+        let state = superwhisper_json(&["status".as_ref()])?;
+        if state["session_id"] != id {
+            return None;
+        }
+        let last = &state["last"];
+        if last["session_id"] == id {
+            let text = last["raw"]
+                .as_str()
+                .or_else(|| last["text"].as_str())?
+                .trim();
+            if text.is_empty() {
                 return None;
             }
+            let aligned = align_text_to_speech(text, speech_segments);
+            return Some(group_words_into_segments(
+                aligned.into_iter().flat_map(|s| s.words).collect(),
+            ));
         }
-    };
-    if !status.success() {
-        return None;
+        if state["phase"] == "idle" {
+            return None;
+        }
     }
-    let mut buf = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_string(&mut buf);
-    }
-    let stdout = buf.trim().to_string();
-    if stdout.is_empty() {
-        return None;
-    }
-    if stdout.starts_with('{') || stdout.starts_with('[') {
-        // Never treat status JSON (e.g. {"ok":true,"session_id":10}) as a plain-text transcript!
-        return parse_whisper_json(&stdout, speech_segments);
-    }
-    Some(align_text_to_speech(&stdout, speech_segments))
+    None
 }
 
 fn try_xai(wav_path: &Path, speech_segments: &[(f64, f64)]) -> Option<Vec<TranscriptSegment>> {
@@ -331,9 +382,18 @@ fn try_xai(wav_path: &Path, speech_segments: &[(f64, f64)]) -> Option<Vec<Transc
     let flac_path = wav_path.with_extension("16k.flac");
     let flac_ok = Command::new("ffmpeg")
         .args([
-            "-y", "-hide_banner", "-loglevel", "error",
-            "-i", &wav_path.to_string_lossy(),
-            "-ac", "1", "-ar", "16000", "-c:a", "flac",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            &wav_path.to_string_lossy(),
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "flac",
             &flac_path.to_string_lossy(),
         ])
         .status()
@@ -377,17 +437,33 @@ fn try_local_faster_whisper(
     speech_segments: &[(f64, f64)],
 ) -> Option<Vec<TranscriptSegment>> {
     let script = r#"
-import json, sys
+import json, sys, os
 from faster_whisper import WhisperModel
-model = WhisperModel("base", device="cpu", compute_type="int8")
-segs, _ = model.transcribe(sys.argv[1], word_timestamps=True)
+import glob
+models = glob.glob(os.path.expanduser("~/.cache/huggingface/hub/models--Systran--faster-*/snapshots/*/model.bin"))
+cached = next((os.path.dirname(x) for x in sorted(models) if os.path.exists(x)), "base")
+model_path = os.getenv("BOTCUT_WHISPER_MODEL",cached)
+model = WhisperModel(model_path, device="cpu", compute_type="int8",cpu_threads=6,local_files_only=True)
+segs, _ = model.transcribe(sys.argv[1], word_timestamps=True, language="en" if "distil" in model_path else None, beam_size=2)
 out = []
 for s in segs:
     words = [{"word": w.word.strip(), "start": w.start, "end": w.end} for w in (s.words or [])]
     out.append({"start": s.start, "end": s.end, "text": s.text.strip(), "words": words})
 print(json.dumps({"segments": out}))
 "#;
-    let out = Command::new("python3")
+    let python = env::var_os("BOTCUT_PYTHON")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            env::current_exe()
+                .ok()?
+                .ancestors()
+                .nth(4)
+                .map(|dir| dir.join(".venv/bin/python"))
+                .filter(|p| p.is_file())
+        })
+        .unwrap_or_else(|| "python3".into());
+    let out = Command::new(python)
+        .env("HF_HUB_OFFLINE", "1")
         .args(["-c", script])
         .arg(wav_path)
         .output()
@@ -420,22 +496,10 @@ pub fn transcribe(
             }
             ("vad".to_string(), vad_fallback_segments(speech_segments))
         }
-        "local" => {
-            if let Some(s) = try_local_faster_whisper(wav_path, speech_segments) {
-                return ("local".to_string(), s);
-            }
-            ("vad".to_string(), vad_fallback_segments(speech_segments))
-        }
+        "vad" => ("vad".to_string(), vad_fallback_segments(speech_segments)),
         _ => {
-            // "auto": xai (word-level timestamps if XAI_API_KEY set) -> local -> superwhisper -> VAD fallback
-            if let Some(s) = try_xai(wav_path, speech_segments) {
-                return ("xai".to_string(), s);
-            }
             if let Some(s) = try_local_faster_whisper(wav_path, speech_segments) {
                 return ("local".to_string(), s);
-            }
-            if let Some(s) = try_superwhisper(wav_path, speech_segments) {
-                return ("superwhisper".to_string(), s);
             }
             ("vad".to_string(), vad_fallback_segments(speech_segments))
         }

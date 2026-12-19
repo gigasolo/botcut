@@ -11,6 +11,7 @@ pub struct ProbeInfo {
     pub height: u32,
     pub fps: f64,
     pub has_audio: bool,
+    pub audio_duration: Option<f64>,
 }
 
 fn parse_fps_ratio(s: &str) -> Option<f64> {
@@ -52,8 +53,7 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let val = json::parse(&stdout)
-        .map_err(|e| format!("Failed to parse ffprobe JSON: {}", e))?;
+    let val = json::parse(&stdout).map_err(|e| format!("Failed to parse ffprobe JSON: {}", e))?;
 
     let mut duration = val
         .get("format")
@@ -61,15 +61,22 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
         .and_then(|s| s.parse::<f64>().ok())
         .unwrap_or(0.0);
 
-    let mut width = 1920u32;
+    let mut width = 0u32;
     let mut height = 1080u32;
     let mut fps = 30.0f64;
     let mut has_audio = false;
+    let mut audio_duration = None;
 
     if let Some(streams) = val.get_array("streams") {
         for st in streams {
             let codec_type = st.get_str("codec_type").unwrap_or("");
-            if codec_type == "video" {
+            if codec_type == "video"
+                && width == 0
+                && st
+                    .get("disposition")
+                    .and_then(|v| v.get_i64("attached_pic"))
+                    != Some(1)
+            {
                 if let Some(w) = st.get_usize("width") {
                     if w > 0 {
                         width = w as u32;
@@ -89,12 +96,15 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
                         fps = fr;
                     }
                 }
-                if duration <= 0.0 {
-                    if let Some(d) = st.get_str("duration").and_then(|s| s.parse::<f64>().ok()) {
-                        duration = d;
-                    }
+                if let Some(d) = st
+                    .get_str("duration")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| *v > 0.)
+                {
+                    duration = d;
                 }
-            } else if codec_type == "audio" {
+            } else if codec_type == "audio" && !has_audio {
+                audio_duration = st.get_str("duration").and_then(|s| s.parse::<f64>().ok());
                 has_audio = true;
                 if duration <= 0.0 {
                     if let Some(d) = st.get_str("duration").and_then(|s| s.parse::<f64>().ok()) {
@@ -105,12 +115,16 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
         }
     }
 
+    if width == 0 || !duration.is_finite() || duration <= 0.0 {
+        return Err(format!("No playable video stream in {}", path.display()));
+    }
     Ok(ProbeInfo {
         duration,
         width,
         height,
         fps,
         has_audio,
+        audio_duration,
     })
 }
 
@@ -162,13 +176,22 @@ pub fn detect_vaapi() -> GpuInfo {
 /// Single-pass ffmpeg decode to 48 kHz stereo IEEE float32 WAV.
 pub fn decode_wav_48k(src: &Path, dst_wav: &Path) -> Result<(), String> {
     if let Some(parent) = dst_wav.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create cache dir: {}", e))?;
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create cache dir: {}", e))?;
     }
     let out = Command::new("ffmpeg")
         .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(src)
-        .args(["-vn", "-ac", "2", "-ar", "48000", "-c:a", "pcm_f32le"])
+        .args([
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-c:a",
+            "pcm_f32le",
+        ])
         .arg(dst_wav)
         .output()
         .map_err(|e| format!("Failed to invoke ffmpeg: {}", e))?;
@@ -243,7 +266,7 @@ fn measure_frame_sharpness(src: &Path, ts: f64) -> f64 {
     }
 }
 
-fn extract_thumb(src: &Path, ts: f64, dst_jpg: &Path) {
+pub fn extract_thumb(src: &Path, ts: f64, dst_jpg: &Path) {
     let _ = Command::new("ffmpeg")
         .args([
             "-y",
@@ -267,8 +290,7 @@ pub fn slice_broll(
     cache_dir: &Path,
     start_beat_id: usize,
 ) -> Result<Vec<BrollBeat>, String> {
-    fs::create_dir_all(cache_dir)
-        .map_err(|e| format!("Failed to create cache dir: {}", e))?;
+    fs::create_dir_all(cache_dir).map_err(|e| format!("Failed to create cache dir: {}", e))?;
 
     let src = Path::new(&clip.path);
     let mut cuts = vec![0.0f64];
@@ -358,7 +380,8 @@ fn find_yunet_model() -> Option<std::path::PathBuf> {
     ];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("../../../../cli/botcut/data/face_detection_yunet_2023mar.onnx"));
+            candidates
+                .push(dir.join("../../../../cli/botcut/data/face_detection_yunet_2023mar.onnx"));
             candidates.push(dir.join("../../../cli/botcut/data/face_detection_yunet_2023mar.onnx"));
         }
     }

@@ -337,10 +337,7 @@ impl<'a> Parser<'a> {
                         let code = self.parse_hex4()?;
                         if (0xD800..=0xDBFF).contains(&code) {
                             if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                return Err(format!(
-                                    "Missing low surrogate at byte {}",
-                                    self.pos
-                                ));
+                                return Err(format!("Missing low surrogate at byte {}", self.pos));
                             }
                             self.pos += 2;
                             let low = self.parse_hex4()?;
@@ -350,8 +347,8 @@ impl<'a> Parser<'a> {
                                     low, self.pos
                                 ));
                             }
-                            let cp = 0x10000
-                                + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let cp =
+                                0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
                             let ch = char::from_u32(cp)
                                 .ok_or_else(|| format!("Invalid unicode scalar {:x}", cp))?;
                             out.push(ch);

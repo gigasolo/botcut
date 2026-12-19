@@ -136,6 +136,9 @@ impl Studio {
                         )
                         .child(label("Switching changes the edit and export target."))
                 }
+                if !txt(&story["summary"]).is_empty() {
+                    body = body.child(label(txt(&story["summary"]).to_owned()));
+                }
                 for warning in list(&story["warnings"]) {
                     body = body.child(label(txt(warning).to_string()))
                 }
@@ -308,10 +311,50 @@ impl Studio {
                     body = body
                         .child(label("Brief locked while processing"))
                         .child(txt(&d["brief"]).to_owned());
+                } else if self.asking {
+                    body = body
+                        .child(btn(cx, "Back to brief", A::Ask))
+                        .child(label("Type or dictate with Superwhisper"))
+                        .child(self.field_view(3, w, cx))
+                        .child(label(
+                            "Try “Remove the intro”, “Make it shorter” or “Use dissolves”.",
+                        ));
+                    let mut routes = row();
+                    for (key, name) in [
+                        ("local", "Local"),
+                        ("huey", "Huey"),
+                        ("duey", "Duey"),
+                        ("grok", "Grok"),
+                    ] {
+                        routes = routes.child(
+                            btn(cx, name, A::Select("editor", key))
+                                .when(d["editor"] == key, |el| el.bg(rgb(ACTIVE))),
+                        );
+                    }
+                    body = body.child(label("Editor")).child(routes);
+                    if d["editor"] != "local" {
+                        let host = match txt(&d["editor"]) {
+                            "grok" => "Grok 4.7 at xAI",
+                            "huey" => "Qwen4 on Huey",
+                            _ => "Qwen4 on Duey",
+                        };
+                        body = body.child(label(format!(
+                            "{host} receives your instruction, V{} and duration ({}s).",
+                            version(p),
+                            duration(p).round()
+                        )));
+                    } else {
+                        body = body.child(label("Common commands run on this device."))
+                    }
+                    body=body.child(label("Applies to the displayed cut. Unsaved brief changes stay with this version."));
                 } else {
                     if !self.advanced && !self.finishing {
                         body = body
-                            .child(label("Direction"))
+                            .child(row().child(label("Direction")).child(btn(
+                                cx,
+                                "Ask for an edit",
+                                A::Ask,
+                            )))
                             .child(self.field_view(0, w, cx));
                         let mut formats = row();
                         for (id, name) in [
@@ -676,13 +719,13 @@ impl Studio {
             )
             .when(self.panel == P::Brief && idle, |rail| {
                 let d = &self.draft;
-                let action = if d["mode"] != "cleanup" && d["strategy"] == "all" {
+                let action = if self.asking {"Create requested cut"} else if d["mode"] != "cleanup" && d["strategy"] == "all" {
                     "Create alternatives"
                 } else {
                     "Create new cut"
                 };
                 let mut footer=col().flex_none().px_3().py_2();
-                    if d["mode"] != "cleanup" && d["ranker"] != "local" {
+                    if !self.asking && d["mode"] != "cleanup" && d["ranker"] != "local" {
                         let host = match txt(&d["ranker"]) {
                             "huey" => "Huey",
                             "duey" => "Duey",
@@ -690,14 +733,14 @@ impl Studio {
                         };
                         footer=footer.child(label(format!("Qwen4 on {host} receives the brief and candidate lines over your tailnet.")))
                     }
-                    if d["mode"] != "cleanup" && d["review"] == "on" {
+                    if !self.asking && d["mode"] != "cleanup" && d["review"] == "on" {
                         footer=footer.child(label("Grok 4.7 receives shot IDs, durations, screen change counts and the target."))
                     }
                 rail.child(footer.when(self.valid_limit(), |footer| {
                             footer.child(primary(cx, action, A::Create))
                         })
                         .when(!self.valid_limit(), |footer| {
-                            footer.child(label("Enter 3 to 300 seconds in the brief."))
+                            footer.child(label(if self.asking {"Enter one instruction, up to 600 characters."}else{"Enter 3 to 300 seconds in the brief."}))
                         }),
                 )
             })

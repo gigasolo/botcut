@@ -482,6 +482,36 @@ fi
         self.run_tool("ffprobe", "-v", "error", video)
         self.assertEqual(project.read_bytes(), original)
 
+    def test_ask_is_atomic_and_follows_active_cut(self):
+        path = self.dir / "ask.edl.json"
+        (self.dir / "words.json").write_text(json.dumps({"segments": [
+            {"start": 1, "end": 2, "text": "Welcome to the product."},
+            {"start": 3, "end": 4.5, "text": "Click the button."}]}))
+        self.run_tool(ENGINE, "ingest", self.source(440), "--transcript", "words.json", "--out", path)
+        original = json.loads(path.read_text())
+        def ask(command, fail=False, route="local"):
+            before = path.read_bytes()
+            self.run_tool(ENGINE, "direct", path, "--ask", route, command, fail=fail)
+            if fail:
+                self.assertEqual(path.read_bytes(), before)
+            return json.loads(path.read_text())
+        ask("remove the intro and add noise", True)
+        ask("remove the intro", True, "grok")
+        ask("remove the intro", True, "untrusted")
+        self.assertTrue(ask("Use dissolves.")["story"]["screen"]["dissolve"])
+        ask("Use dissolves", True)
+        trimmed = ask("Remove the intro")
+        self.assertEqual(trimmed["cut_id"], 3)
+        self.assertIn("From V2", trimmed["story"]["summary"])
+        self.assertFalse(trimmed["lines"][0]["keep"])
+        ask("remove intro", True)
+        self.run_tool(ENGINE, "direct", path, "--switch-cut", "1")
+        self.assertEqual(json.loads(path.read_text())["timeline"], original["timeline"])
+        locked = json.loads(path.read_text())
+        locked["story"]["pinned"] = [0]
+        path.write_text(json.dumps(locked))
+        ask("remove intro", True)
+
     def test_speech_and_measured_word_captions(self):
         path = self.dir / "voice.edl.json"
         (self.dir / "words.json").write_text(json.dumps({"segments": [

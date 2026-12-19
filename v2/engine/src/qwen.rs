@@ -21,7 +21,7 @@ pub fn rank(route: &str, prompt: &str) -> Result<(String, String), String> {
             crate::events::stage(&format!("Verifying Qwen4 on {host}"))
         }
         eprintln!("[direct] Checking Qwen4 on {host}…");
-        if let Ok(text) = request(host, prompt) {
+        if let Ok(text) = request(host, prompt, SYSTEM) {
             return Ok((host.to_string(), text));
         }
     }
@@ -31,12 +31,20 @@ pub fn rank(route: &str, prompt: &str) -> Result<(String, String), String> {
     ))
 }
 
-fn request(host: &str, prompt: &str) -> Result<String, ()> {
+pub fn instruction(host: &str, prompt: &str) -> Result<String, String> {
+    if !matches!(host, "huey" | "duey") {
+        return Err("Unknown worker".into());
+    }
+    crate::events::stage(&format!("Checking Qwen4 on {host}"));
+    request(host, prompt, crate::ask::SYSTEM)
+        .map_err(|_| format!("Qwen4 on {host} unavailable. Try Local."))
+}
+fn request(host: &str, prompt: &str, system: &'static str) -> Result<String, ()> {
     let cmd = format!(
         r#"if ! curl -q -s --noproxy '*' --max-time 3 -o /dev/null http://127.0.0.1:11436/health </dev/null; then
 omarchy models start {MODEL} </dev/null >&2 || exit 1
 fi
-exec timeout -k 5 120 pi --mode rpc --no-session --no-tools --no-skills --no-mcp --no-context-files --no-prompt-templates --no-themes --no-approve --provider omarchy-local --model {MODEL} --thinking off --system-prompt '{SYSTEM}'"#
+exec timeout -k 5 120 pi --mode rpc --no-session --no-tools --no-skills --no-mcp --no-context-files --no-prompt-templates --no-themes --no-approve --provider omarchy-local --model {MODEL} --thinking off --system-prompt '{system}'"#
     );
     let mut child = Command::new("timeout")
         .arg("--foreground")

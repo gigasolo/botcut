@@ -118,3 +118,9 @@ Media tests use generated clips and a loopback server. The ignored workflow test
 Edit brief → Audio & captions → Speech applies gentle noise reduction to dialogue before ducking music. The default Standard mix retains the original audio processing. Both target −16 LUFS and −1.5 dBTP. The final MP4 is measured again and the status shows peak and loudness or a warning. Intentionally silent exports remain valid.
 
 Use `direct demo.edl.json --picture-only --voice speech --caption-style words` for a new version without reselection. Voice accepts `original` or `speech`. Caption styles are `classic`, `bold` and `words`. With Words, preview and burned captions use `story.word_cues`. Lines without measured word timing use phrases, including legacy projects. SRT always uses phrase cues. Use `--captions` when exporting to burn them in.
+
+### Ask for an edit
+
+Edit brief → Ask for an edit opens a separate instruction field. Type or use your Superwhisper shortcut to paste a dictation. Check the text before pressing Create requested cut. Dictation follows the Superwhisper processing mode. Local commands include “Remove the intro” (first line), “Remove repeats” (exact repeated lines of at least three words), “Make it shorter”, “Make it 30 seconds”, “Full cleanup”, “Lead with the benefit”, “Focus on …”, “Zoom in”, “Zoom out”, “Use dissolves”, “Clean cuts” and “Reduce noise”. Ask for one change at a time.
+
+Use `direct demo.edl.json --ask local "Make it shorter"`. Substitute `huey`, `duey` or `grok` for free-form classification. Only the current instruction, version and duration go to the selected model. Grok uses XAI_API_KEY. There is no fallback to another host. The saved instruction and summary live on the new cut. A follow-up works from the active version. Return to an earlier version to branch.

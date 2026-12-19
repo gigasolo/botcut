@@ -23,6 +23,8 @@ pub struct Cue {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Story {
+    pub instruction: String,
+    pub summary: String,
     pub speech: bool,
     pub caption_style: String,
     pub aligned: Vec<usize>,

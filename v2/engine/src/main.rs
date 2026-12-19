@@ -1,4 +1,5 @@
 mod alternatives;
+mod ask;
 mod director;
 mod dsp;
 mod edl;
@@ -40,7 +41,7 @@ fn usage() {
         "BotCut v2 Engine (pure Rust)\n\n\
          Usage:\n\
          \x20 botcut-engine ingest <file1> [file2 ...] --out <project.edl.json> [--mode demo|update|cleanup] [--brief TEXT] [--seconds N] [--reference VERSION] [--transcript FILE] [--stt local|vad|superwhisper|xai] [--cloud-director] [--edit light|tight] [--motion subtle|off] [--broll <file>] [--music <file>] [--prompt \"...\"]\n\
-         \x20 botcut-engine direct <project.edl.json> [--new-cut | --switch-cut N] [--strategy balanced|action|benefit|all] [--review-timing] [--voice original|speech] [--caption-style classic|bold|words] [--screen frame,waits,dissolve,black,redact|off] [--pointer-track FILE] [--ranker local|auto|huey|duey] [--edit light|tight] [--motion subtle|off] [--mode demo|update|cleanup] [--brief TEXT] [--seconds N] [--reference VERSION] [--replace-shot INDEX FILE] [--cloud-director] [--rebuild-only] [--prompt \"...\"] [--pacing 0.0..1.0] [--energy 0.0..1.0] [--polish 0.0..1.0] [--look clean|cinema|social]\n\
+         \x20 botcut-engine direct <project.edl.json> [--new-cut | --switch-cut N | --ask local|huey|duey|grok TEXT] [--strategy balanced|action|benefit|all] [--review-timing] [--voice original|speech] [--caption-style classic|bold|words] [--screen frame,waits,dissolve,black,redact|off] [--pointer-track FILE] [--ranker local|auto|huey|duey] [--edit light|tight] [--motion subtle|off] [--mode demo|update|cleanup] [--brief TEXT] [--seconds N] [--reference VERSION] [--replace-shot INDEX FILE] [--cloud-director] [--rebuild-only] [--prompt \"...\"] [--pacing 0.0..1.0] [--energy 0.0..1.0] [--polish 0.0..1.0] [--look clean|cinema|social]\n\
          \x20 botcut-engine export <project.edl.json> --out <movie.mp4> [--captions] [--reviewed-masks] [--replace]\n\
          \x20 botcut-engine play <project.edl.json>"
     );
@@ -520,6 +521,29 @@ fn cmd_direct(args: &[String]) -> Result<(), String> {
     use sha2::Digest;
     let base_hash = sha2::Sha256::digest(fs::read(&edl_path).map_err(|e| e.to_string())?);
     let mut project = Project::load(&edl_path)?;
+    let offset = if args.get(1).is_some_and(|v| v == "--revision") {
+        3
+    } else {
+        1
+    };
+    if args.get(offset).is_some_and(|v| v == "--ask") {
+        if offset == 3 {
+            verify_revision(&edl_path, &args[2])?
+        }
+        let [route, text] = &args[offset + 1..] else {
+            return Err("Use --ask EDITOR INSTRUCTION".into());
+        };
+        storage::check_sources(&mut project)?;
+        ask::apply(&mut project, route, text)?;
+        story::finish(&mut project, &cache_dir)?;
+        storage::check_sources(&mut project)?;
+        verify_revision(&edl_path, &format!("{:x}", base_hash))?;
+        events::publish(&format!("Saving V{}", project.cut_id))?;
+        project.save(&edl_path)?;
+        events::stored(&edl_path)?;
+        println!("{}", project.story.summary);
+        return Ok(());
+    }
     let mut new_cut = false;
     let mut review = false;
     let mut visual = false;
@@ -791,6 +815,8 @@ fn cmd_direct(args: &[String]) -> Result<(), String> {
         archived.change_cut(None)?;
         project.saved_cuts = archived.saved_cuts;
         project.cut_id = archived.cut_id;
+        project.story.instruction.clear();
+        project.story.summary.clear();
     }
     storage::check_sources(&mut project)?;
     if note && !cloud {

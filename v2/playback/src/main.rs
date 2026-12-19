@@ -64,6 +64,7 @@ enum Intent {
     Close,
     Advanced,
     FinishOptions,
+    Ask,
     Custom,
     Confirm,
     Back,
@@ -104,12 +105,13 @@ struct Studio {
     rev: String,
     draft: Value,
     drafts: std::collections::HashMap<u64, Value>,
-    fields: [input::Field; 3],
+    fields: [input::Field; 4],
     field: Option<usize>,
     inputs: Vec<FocusHandle>,
     custom: bool,
     advanced: bool,
     finishing: bool,
+    asking: bool,
     confirm: Option<workflow::Confirm>,
     returning: bool,
     route: Option<mpsc::Receiver<String>>,
@@ -169,6 +171,7 @@ impl Studio {
             custom: false,
             advanced: false,
             finishing: false,
+            asking: false,
             confirm: None,
             returning: false,
             route: None,
@@ -396,7 +399,7 @@ fn main() -> Result<()> {
                         let focus = cx.focus_handle();
                         window.focus(&focus, cx);
                         let mut v = Studio::new(Some(focus), smoke);
-                        v.inputs = (0..3).map(|_| cx.focus_handle().tab_stop(true)).collect();
+                        v.inputs = (0..4).map(|_| cx.focus_handle().tab_stop(true)).collect();
                         if !args.is_empty() {
                             let r = v.open(args.into_iter().map(PathBuf::from).collect());
                             v.report(r)

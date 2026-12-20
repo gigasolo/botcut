@@ -1673,6 +1673,36 @@ mod tests {
     }
 
     #[test]
+    fn production_chatter_stays_out_of_continuations_and_fallbacks() {
+        let mut p = editorial_project(&["Click export on the report", "Thanks for watching."]);
+        direct_project(&mut p).unwrap();
+        assert_eq!(retained(&p), [0]);
+        let mut q = editorial_project(&[
+            "Off the record the price changed.",
+            "Scheduling is coming soon.",
+        ]);
+        direct_project(&mut q).unwrap();
+        assert_eq!(retained(&q), [1]);
+    }
+
+    #[test]
+    fn brief_match_beats_unrelated_action_and_result() {
+        let mut p = editorial_project(&[
+            "Click the report.",
+            "This saves hours.",
+            "Scheduling is available.",
+        ]);
+        p.story.brief = "Scheduling".into();
+        p.story.changes.insert(0, vec![0.1, 0.2, 0.4]);
+        direct_project(&mut p).unwrap();
+        assert_eq!(retained(&p), [2]);
+        assert!(!same_take(
+            "The plan costs $150 today.",
+            "The plan costs not $150 today."
+        ));
+    }
+
+    #[test]
     fn cleanup_does_not_apply_editorial_filters() {
         let mut p = editorial_project(&[
             "Welcome back to the demo.",

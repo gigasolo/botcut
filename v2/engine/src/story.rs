@@ -418,6 +418,7 @@ fn sentence_end(lines: &[Line], i: usize) -> Option<usize> {
             || (j > i
                 && (l.start - lines[j - 1].end > 0.85
                     || aside(&l.text)
+                    || housekeeping(&l.text.to_lowercase())
                     || tentative(&l.text.to_lowercase())))
         {
             break;
@@ -793,10 +794,8 @@ pub fn select(p: &mut Project) -> Result<(), String> {
         if action(&t) && payoff(p, *i, &goal, left - (l.end - l.start + 0.4)).is_some() {
             value += if p.story.mode == "demo" { 5. } else { 1. };
         }
-        if !goal.is_empty() && !tokens(&t).is_disjoint(&goal) {
-            value += 4.
-        }
-        std::cmp::Reverse((value * 1000.).round() as i64)
+        let on_brief = !goal.is_empty() && !tokens(&t).is_disjoint(&goal);
+        std::cmp::Reverse((on_brief, (value * 1000.).round() as i64))
     });
     // A standalone sentence can be stranded between unusable takes.
     // For longer, unconstrained cuts, test how much of the surrounding
@@ -910,6 +909,9 @@ pub fn select(p: &mut Project) -> Result<(), String> {
                 }
                 let mut required = false;
                 if j > i {
+                    if housekeeping(&l.text.to_lowercase()) {
+                        break;
+                    }
                     let prev = &p.lines[j - 1];
                     let qualifier = qualifies(&l.text);
                     required = qualifier;
@@ -952,11 +954,14 @@ pub fn select(p: &mut Project) -> Result<(), String> {
             })
         {
             chosen.insert(l.id);
-        } else if p.lines.iter().any(|l| l.keep)
-            && !p.lines.iter().any(|l| l.keep && aside(&l.text))
-        {
-            // Keep tentative wording intact so the user can review the source.
-            return Ok(());
+        } else if p.lines.iter().any(|l| l.keep && !aside(&l.text)) {
+            // Leave tentative wording intact for review without restoring asides.
+            chosen.extend(
+                p.lines
+                    .iter()
+                    .filter(|l| l.keep && !aside(&l.text))
+                    .map(|l| l.id),
+            );
         } else {
             return Err("No moments remain. Restore a line before making a new cut.".into());
         }
@@ -1003,6 +1008,7 @@ pub fn select(p: &mut Project) -> Result<(), String> {
             if b.clip_id != l.clip_id
                 || !b.keep
                 || aside(&b.text)
+                || housekeeping(&b.text.to_lowercase())
                 || b.start - p.lines[k - 1].end > 0.85
                 || b.end - l.end + 0.4 > room
                 || tentative(&b.text.to_lowercase())

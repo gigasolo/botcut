@@ -94,16 +94,17 @@ def ask(
     key = os.environ.get("XAI_API_KEY")
     if not key:
         raise SystemExit("XAI_API_KEY is not set")
-    body = {**chat_fields(effort=effort), "messages": messages, "response_format": schema}
+    attempt_messages = list(messages)
     for attempt in range(max(1, tries)):
+        body = {**chat_fields(effort=effort), "messages": attempt_messages, "response_format": schema}
         response = post(
             llm_url(),
             key=key,
             label="LLM",
             read_timeout=read_timeout,
-            send=lambda: {
+            send=lambda b=body: {
                 "headers": {"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                "json": body,
+                "json": b,
             },
         )
         try:
@@ -112,9 +113,16 @@ def ask(
             content = answer["choices"][0]["message"]["content"]
             payload = json.loads(content)
             result = parse(payload) if parse else payload
-        except _MALFORMED:
+        except _MALFORMED as exc:
             if attempt + 1 < max(1, tries):
                 print("Trying again", flush=True)
+                attempt_messages = [
+                    *attempt_messages,
+                    {
+                        "role": "user",
+                        "content": f"Previous response was invalid: {exc}. Return valid JSON matching the schema.",
+                    },
+                ]
             continue
         if tape is not None:
             tape.write(what, messages, content)

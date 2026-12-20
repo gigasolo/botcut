@@ -28,7 +28,7 @@ from botcut.broll import (
 from botcut import angles as cams
 from botcut.llm import ask
 from botcut.frame import close_ids
-from botcut.pick import hook_line
+from botcut.pick import hook_line, pace_max_pause
 
 # The offscreen revise test expects these sentences.
 FAKE_INTENT = "A frenzied cut."
@@ -43,8 +43,10 @@ DELIVERS = ("none", "render", "captions", "short")
 FILLERS = ("same", "cut", "keep")
 # How often the picture changes between cameras on the same take. same leaves it as it is.
 CAMERAS = ("same", "calm", "normal", "busy", "off")
-_FIELDS = {"reply", "intent", "pace", "dip", "keep", "deliver", "covers", "fillers", "cameras", "favor"}
-_LATER_FIELDS = {"covers", "fillers", "cameras", "favor"}
+_FIELDS = {
+    "reply", "intent", "pace", "dip", "keep", "deliver", "covers", "fillers", "cameras", "favor", "hook", "close",
+}
+_LATER_FIELDS = {"covers", "fillers", "cameras", "favor", "hook", "close"}
 _KEEP_FIELDS = {"id", "reason"}
 _COVER_FIELDS = {"beat", "line", "through", "reason"}
 
@@ -58,6 +60,7 @@ REVISE_SCHEMA = {
             "additionalProperties": False,
             "required": [
                 "reply", "intent", "pace", "dip", "keep", "deliver", "covers", "fillers", "cameras", "favor",
+                "hook", "close",
             ],
             "properties": {
                 "reply": {"type": "string"},
@@ -80,6 +83,11 @@ REVISE_SCHEMA = {
                 "fillers": {"type": "string", "enum": list(FILLERS)},
                 "cameras": {"type": "string", "enum": list(CAMERAS)},
                 "favor": {"type": "integer"},
+                "hook": {"type": ["integer", "null"]},
+                "close": {
+                    "type": ["array", "null"],
+                    "items": {"type": "integer"},
+                },
                 "covers": {
                     "type": "array",
                     "items": {
@@ -115,6 +123,8 @@ REVISE_SYSTEM = (
     "filmed the same take. same leaves the cameras and favor as they are, and off stays on the main "
     "camera. Favor is the number of the camera to stay on most of the time, or -1 for none. "
     "With no cameras listed, return same and -1. "
+    "Hook is the utterance id to open the movie on, -1 to clear the hook, or null to leave it unchanged. "
+    "Close is a list of key line ids to show closer on the speaker, or null to leave close lines unchanged. "
     "Do not return times, padding, or any join other than dip on or off. "
     "A listed id is kept. An id you leave out is dropped. Do not invent ids. "
     "Covers is the full list of B-roll runs to keep. "
@@ -170,54 +180,62 @@ def apply_revise(lines: list[dict], keep: list[dict]) -> list[dict]:
 def parse_revise(payload: dict) -> dict:
     # A proposal saved before cuts inside lines has no fillers, and one with no B-roll has no covers.
     if not isinstance(payload, dict) or not (_FIELDS - _LATER_FIELDS <= set(payload) <= _FIELDS):
-        raise SystemExit("LLM response was not a revise")
+        raise ValueError("LLM response was not a revise")
     # A proposal saved before there were second cameras says nothing about them.
     cameras = payload.get("cameras") or "same"
     favor = payload.get("favor")
     if favor is None:
         favor = -1
     if cameras not in CAMERAS or isinstance(favor, bool) or not isinstance(favor, int):
-        raise SystemExit("LLM response was not a revise")
+        raise ValueError("LLM response was not a revise")
     fillers = payload.get("fillers", "same")
     if fillers is None:
         fillers = "same"
     if fillers not in FILLERS:
-        raise SystemExit("LLM response was not a revise")
+        raise ValueError("LLM response was not a revise")
     reply = payload["reply"]
     covers = payload.get("covers")
     if covers is not None:
         if not isinstance(covers, list):
-            raise SystemExit("LLM response was not a revise")
+            raise ValueError("LLM response was not a revise")
         for item in covers:
             if not isinstance(item, dict) or set(item) != _COVER_FIELDS:
-                raise SystemExit("LLM response was not a revise")
+                raise ValueError("LLM response was not a revise")
             for key in ("beat", "line", "through"):
                 if isinstance(item[key], bool) or not isinstance(item[key], int):
-                    raise SystemExit("LLM response was not a revise")
+                    raise ValueError("LLM response was not a revise")
             if not isinstance(item["reason"], str):
-                raise SystemExit("LLM response was not a revise")
+                raise ValueError("LLM response was not a revise")
     intent = payload["intent"]
     pace = payload["pace"]
     dip = payload["dip"]
     keep = payload["keep"]
     deliver = payload["deliver"]
     if not isinstance(reply, str) or not reply.strip():
-        raise SystemExit("LLM response was not a revise")
+        raise ValueError("LLM response was not a revise")
     if not isinstance(intent, str) or not intent.strip():
-        raise SystemExit("LLM response was not a revise")
+        raise ValueError("LLM response was not a revise")
     if pace not in PACES or deliver not in DELIVERS or type(dip) is not bool:
-        raise SystemExit("LLM response was not a revise")
+        raise ValueError("LLM response was not a revise")
     if not isinstance(keep, list):
-        raise SystemExit("LLM response was not a revise")
+        raise ValueError("LLM response was not a revise")
     parsed_keep = []
     for item in keep:
         if not isinstance(item, dict) or set(item) != _KEEP_FIELDS:
-            raise SystemExit("LLM response was not a revise")
+            raise ValueError("LLM response was not a revise")
         uid = item["id"]
         reason = item["reason"]
         if isinstance(uid, bool) or not isinstance(uid, int) or not isinstance(reason, str):
-            raise SystemExit("LLM response was not a revise")
+            raise ValueError("LLM response was not a revise")
         parsed_keep.append({"id": uid, "reason": reason})
+    hook_val = payload.get("hook")
+    if hook_val is not None and (isinstance(hook_val, bool) or not isinstance(hook_val, int)):
+        raise ValueError("LLM response was not a revise")
+    close_val = payload.get("close")
+    if close_val is not None:
+        if not isinstance(close_val, list) or any(isinstance(v, bool) or not isinstance(v, int) for v in close_val):
+            raise ValueError("LLM response was not a revise")
+        close_val = list(close_val)
     return {
         "reply": " ".join(reply.split()),
         "intent": intent.strip(),
@@ -229,6 +247,8 @@ def parse_revise(payload: dict) -> dict:
         "fillers": fillers,
         "cameras": cameras,
         "favor": favor if favor >= 0 else -1,
+        "hook": hook_val,
+        "close": close_val,
     }
 
 
@@ -323,7 +343,10 @@ def apply_proposal(cuts_path: str) -> None:
         raise SystemExit("The proposal could not be read")
     if not isinstance(stored, dict):
         raise SystemExit("The proposal could not be read")
-    result = parse_revise({key: stored.get(key) for key in _FIELDS})
+    try:
+        result = parse_revise({key: stored.get(key) for key in _FIELDS})
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     _out_dir, doc = load_cuts(cuts_path)
     lines = doc.get("lines") or []
     if not lines:
@@ -341,13 +364,19 @@ def _land(cuts_path: str, doc: dict, lines: list[dict], result: dict) -> None:
     out_dir = os.path.dirname(os.path.abspath(cuts_path))
     clips = doc.get("clips") or []
     beats = collect_beats(clips, load_beats(out_dir, clips))
-    # The line the movie opens on stays the opening while it is kept.
-    opening = hook_line(new_lines, doc.get("hook"))
+    # The line the movie opens on stays the opening while it is kept, unless the revise updates hook.
+    wanted_hook = doc.get("hook")
+    if "hook" in result and result["hook"] is not None:
+        wanted_hook = None if result["hook"] < 0 else result["hook"]
+    opening = hook_line(new_lines, wanted_hook)
     hook = int(opening["id"]) if opening else None
     if hook is None:
         doc.pop("hook", None)
-    # A line shown close stays so while it is kept.
-    close = close_ids(doc.get("close"), new_lines)
+    else:
+        doc["hook"] = hook
+    # A line shown close stays so while it is kept, unless the revise updates close.
+    wanted_close = result["close"] if ("close" in result and result["close"] is not None) else doc.get("close")
+    close = close_ids(wanted_close, new_lines)
     if close:
         doc["close"] = close
     else:
@@ -396,7 +425,6 @@ def _land(cuts_path: str, doc: dict, lines: list[dict], result: dict) -> None:
         if not line.get("keep")
     ]
     doc["revise"] = {"pace": result["pace"], "dip": result["dip"], "deliver": result["deliver"]}
-    # The next Cut or Render applies the pace. A revise must not move max_pause.
     path = os.path.abspath(cuts_path)
     Path(path).write_text(json.dumps(doc, indent=2) + "\n")
     kept_n = sum(1 for line in new_lines if line.get("keep"))
@@ -446,6 +474,7 @@ def _plan(
         REVISE_SCHEMA,
         what="a revise",
         parse=parse_revise,
+        tries=2,
     )
 
 

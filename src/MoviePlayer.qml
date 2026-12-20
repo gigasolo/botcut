@@ -15,6 +15,9 @@ Item {
     property var coverItem
     // True while the cover player has a frame on screen for the window it was asked for.
     property bool coverShown: false
+    property string lastCoverPath: ""
+    property real lastCoverUntil: -1
+    property string playbackError: ""
 
     MediaPlayer {
         id: player
@@ -119,6 +122,7 @@ Item {
 
         onSourceChanged: {
             root.stopCover();
+            root.playbackError = "";
             primeFallback.stop();
             priming = false;
             primed = false;
@@ -128,13 +132,20 @@ Item {
             ++lineToken;
         }
         onMediaStatusChanged: {
-            if (mediaReady())
+            if (mediaReady()) {
+                root.playbackError = "";
                 startPriming();
+            }
         }
         onPlaybackStateChanged: {
             if (playbackState === MediaPlayer.PlayingState)
                 seekPlayingLine(lineToken);
             root.syncCover();
+        }
+        onErrorOccurred: (error, errorString) => {
+            if (error !== MediaPlayer.NoError) {
+                root.playbackError = errorString ? String(errorString) : qsTr("Playback failed");
+            }
         }
         onPositionChanged: {
             if (pauseHeldLine())
@@ -298,6 +309,8 @@ Item {
         cover.stop();
         cover.wantMs = -1;
         root.coverShown = false;
+        root.lastCoverPath = "";
+        root.lastCoverUntil = -1;
     }
 
     // A frame from the cover player. Only one near the asked time counts: play()
@@ -354,6 +367,15 @@ Item {
     Connections {
         target: root.host
         function onCoverNowChanged() {
+            var now = root.host.coverNow;
+            var nextPath = (now && now.path) ? String(now.path) : "";
+            var nextUntil = (now && now.until !== undefined) ? Number(now.until) : -1;
+            if (nextPath === root.lastCoverPath
+                    && nextUntil === root.lastCoverUntil
+                    && (nextPath === "" || (cover.playbackState === MediaPlayer.PlayingState && root.coverShown)))
+                return;
+            root.lastCoverPath = nextPath;
+            root.lastCoverUntil = nextUntil;
             root.syncCover();
         }
     }

@@ -28,7 +28,10 @@ CutLaunch cutRunLaunch(const QStringList &files, const QString &mode, const QStr
                        const QString &resolution = QStringLiteral("source"),
                        const QString &aspect = QStringLiteral("source"),
                        bool pip = false,
-                       const QString &liveTitle = QString());
+                       const QString &liveTitle = QString(),
+                       const QString &stt = QStringLiteral("xai"),
+                       const QString &music = QString(),
+                       const QString &preset = QString());
 
 CutLaunch cutRenderLaunch(const QString &outDir, const QString &botcutCli, const QString &uv,
                           const QString &cliProject,
@@ -38,7 +41,8 @@ CutLaunch cutRenderLaunch(const QString &outDir, const QString &botcutCli, const
                           const QString &aspect = QStringLiteral("source"),
                           const QString &outFile = QString(),
                           bool pip = false,
-                          const QString &liveTitle = QString());
+                          const QString &liveTitle = QString(),
+                          const QString &music = QString());
 
 // The zoom on the speaker: off, or auto. The command line's cuts, push, and lines still pass. Anything else is off.
 QString zoomValue(const QString &zoom);
@@ -50,7 +54,10 @@ QString aspectValue(const QString &aspect);
 
 // captions and short take the cuts.json file. A directory is not a valid path.
 CutLaunch cutCaptionsLaunch(const QString &cutsPath, const QString &botcutCli, const QString &uv,
-                            const QString &cliProject);
+                            const QString &cliProject,
+                            const QString &style = QStringLiteral("srt"),
+                            bool burn = false,
+                            const QString &lowerThird = QString());
 
 CutLaunch cutShortLaunch(const QString &cutsPath, const QString &botcutCli, const QString &uv,
                          const QString &cliProject);

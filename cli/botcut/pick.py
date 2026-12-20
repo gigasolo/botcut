@@ -419,7 +419,7 @@ def trim_cuts(utt: dict, phrases: list, known: list[dict] | None = None) -> list
             if row is not None:
                 claimed.append((first, last))
                 found.append({**row, "cut": True})
-            break
+                break
     return sorted(found, key=lambda cut: cut["from"])
 
 
@@ -564,7 +564,7 @@ def pick(
 # A shoot that fits in one request is read and cut in the same one: every retake is
 # already side by side there, so a first pass that only outlines it is time spent twice.
 # The bench found no gain from more thought here on the one case there is, at twice the wait.
-FOLD_EFFORT = "low"
+FOLD_EFFORT = "medium"
 
 FOLD_NOTE = (
     "\nRead all of it first, the way an editor reads a shoot before cutting it. "
@@ -884,6 +884,12 @@ PACE_PROFILES: dict[str, dict[str, float]] = {
 }
 
 
+def pace_max_pause(pace: str) -> float:
+    """Return the canonical max_pause trigger for a named pace."""
+    profile = PACE_PROFILES.get(str(pace or "").strip().lower(), PACE_PROFILES["measured"])
+    return float(profile["trigger"])
+
+
 def pace_profile(max_pause: float) -> dict[str, float | str]:
     """Map a max_pause value to a prosody-aware pause-tightening profile."""
     mp = float(max_pause)
@@ -1127,6 +1133,8 @@ def decision_lines(utts: list[dict], keep: list[dict]) -> list[dict]:
         still = str(utt.get("still") or "")
         if still and os.path.isfile(still):
             row["still"] = os.path.abspath(still)
+        if isinstance(utt.get("delivery"), dict) and utt["delivery"].get("tags"):
+            row["delivery"] = dict(utt["delivery"])
         # Every cut on offer is listed, so one the model left in can still be taken by hand.
         offered = [
             {**cut, "cut": number in taken.get(uid, set())}
@@ -1197,8 +1205,10 @@ def trim_note_for_pace(max_pause: float) -> str:
 
 
 def _user_message(utts: list[dict], *, max_pause: float = 0.85) -> str:
+    from botcut.media import delivery_note
+
     rows = "\n".join(
-        f"[{u['id']}] (clip {u['clip']}, {u['start']:.2f}-{u['end']:.2f}) {u['text']}{_offer(u)}"
+        f"[{u['id']}] (clip {u['clip']}, {u['start']:.2f}-{u['end']:.2f}) {u['text']}{delivery_note(u)}{_offer(u)}"
         for u in utts
     )
     return (CUTS_NOTE if any(u.get("cuts") for u in utts) else "") + trim_note_for_pace(max_pause) + rows

@@ -72,7 +72,7 @@ Item {
                     // has a fixed height, so this never thrashes on resize.
                     sourceSize.height: track.height
                     fillMode: Image.PreserveAspectCrop
-                    asynchronous: true; cache: false
+                    asynchronous: true; cache: true
                     source: index < backend.thumbReadyCount ? "image://thumbs/" + backend.thumbRevision + "/" + index : ""
                 }
             }
@@ -192,6 +192,20 @@ Item {
                 }
                 Handle { leading: true }
                 Handle { leading: false }
+                Text {
+                    visible: root.plan && clipItem.width > 70 && clipItem.range
+                             && clipItem.range.text !== undefined && String(clipItem.range.text).trim() !== ""
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.leftMargin: root.handleW + 6
+                    anchors.rightMargin: root.handleW + (remove.visible ? 28 : 6)
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: clipItem.range && clipItem.range.text !== undefined ? String(clipItem.range.text).trim() : ""
+                    color: theme.foreground
+                    opacity: 0.72
+                    font.pixelSize: 11
+                    elide: Text.ElideRight
+                }
                 // Remove this clip. Only offered when another clip would remain.
                 Rectangle {
                     id: remove
@@ -406,7 +420,29 @@ Item {
             if (onRemove(mouse.x, mouse.y)) return
             var hit = hitTest(mouse.x)
             if (hit.clip < 0) root.timeline.restoreGap(hit.gap)
+            else if (!hit.handle && typeof root.timeline.split === "function")
+                root.timeline.split(root.timeForX(mouse.x))
             hover(mouse.x, mouse.y)
+        }
+        onWheel: wheel => {
+            if (root.durationSec <= 0 || root.width <= 0 || wheel.angleDelta.y === 0)
+                return
+            var anchor = root.timeForX(wheel.x)
+            var factor = wheel.angleDelta.y > 0 ? 0.8 : 1.25
+            var minLen = Math.min(root.durationSec, 2.0)
+            var newLen = Math.max(minLen, Math.min(root.durationSec, root.windowLen * factor))
+            if (newLen >= root.durationSec - 0.05) {
+                root.zoomed = false
+            } else {
+                var ratio = Math.max(0, Math.min(1, wheel.x / root.width))
+                var newStart = Math.max(0, Math.min(root.durationSec - newLen, anchor - ratio * newLen))
+                root.viewStartSec = newStart
+                root.viewEndSec = newStart + newLen
+                root.zoomed = true
+            }
+            if (!root.plan)
+                backend.requestThumbs(root.windowStart, root.windowEnd)
+            wheel.accepted = true
         }
         onExited: { clipHovered = -1; gapHovered = -1; splitHovered = -1; removeHovered = false }
     }

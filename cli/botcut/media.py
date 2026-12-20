@@ -83,6 +83,32 @@ def grab_still(video: str, at: float, dest: str) -> bool:
     return proc.returncode == 0 and os.path.isfile(dest) and os.path.getsize(dest) > 0
 
 
+def grab_stills_batch(video: str, items: list[tuple[float, str]], chunk_size: int = 24) -> None:
+    """Extract multiple stills from `video` in batched ffmpeg calls, falling back per-still if needed."""
+    if not items or not os.path.isfile(video):
+        return
+    for offset in range(0, len(items), chunk_size):
+        batch = items[offset : offset + chunk_size]
+        for _at, dest in batch:
+            os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+        if len(batch) == 1:
+            grab_still(video, batch[0][0], batch[0][1])
+            continue
+        cmd = ["ffmpeg", "-y", "-v", "error"]
+        for at, _dest in batch:
+            cmd += ["-ss", f"{max(0.0, at):.3f}", "-i", video]
+        for idx, (_at, dest) in enumerate(batch):
+            cmd += ["-map", f"{idx}:v:0", "-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "5", dest]
+        try:
+            subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            pass
+        # Fall back cleanly for any still that did not land.
+        for at, dest in batch:
+            if not (os.path.isfile(dest) and os.path.getsize(dest) > 0):
+                grab_still(video, at, dest)
+
+
 def probe(path: str, need_audio: bool = True) -> dict:
     """Read one file. A spoken shot needs a sound track. B-roll and still images may be silent."""
     if not os.path.isfile(path):
@@ -264,15 +290,48 @@ def silence_threshold(levels: tuple[float, float] | None) -> float:
 
 
 def silences_from_levels(
-    level, threshold: float, duration: float, step_s: float = 0.05, min_dur: float = 0.3
+    level,
+    threshold: float,
+    duration: float,
+    step_s: float = 0.05,
+    min_dur: float = 0.3,
+    *,
+    breath_max_s: float = 0.25,
+    breath_margin_db: float = 6.0,
 ) -> list[tuple[float, float]]:
-    """Contiguous runs below `threshold` dB lasting at least `min_dur` seconds."""
+    """Contiguous runs below `threshold` dB lasting at least `min_dur` seconds.
+
+    Short low-energy breath spikes (< `breath_max_s` and < `threshold + breath_margin_db`)
+    surrounded by silence on both sides are bridged so audible inhales do not split a pause
+    or get sliced mid-breath.
+    """
     if len(level) == 0:
         return []
-    quiet = level < threshold
+    quiet = [bool(v < threshold) for v in level]
+    total = len(quiet)
+    # Bridge brief low-energy breath spikes flanked by quiet frames on both sides.
+    max_breath_frames = max(0, int(round(breath_max_s / step_s)))
+    if max_breath_frames > 0:
+        idx = 0
+        while idx < total:
+            if not quiet[idx]:
+                run_start = idx
+                while idx < total and not quiet[idx]:
+                    idx += 1
+                run_end = idx
+                run_len = run_end - run_start
+                if (
+                    run_start > 0
+                    and run_end < total
+                    and run_len <= max_breath_frames
+                    and all(float(level[k]) < threshold + breath_margin_db for k in range(run_start, run_end))
+                ):
+                    for k in range(run_start, run_end):
+                        quiet[k] = True
+            else:
+                idx += 1
     pairs: list[tuple[float, float]] = []
     start_idx: int | None = None
-    total = len(quiet)
     for idx, is_quiet in enumerate(quiet):
         if is_quiet and start_idx is None:
             start_idx = idx
@@ -304,6 +363,100 @@ def silences(flac: str, duration: float) -> list[tuple[float, float]]:
     level = _frame_levels(np.frombuffer(proc.stdout, dtype=np.int16))
     threshold = silence_threshold(_levels_from_db(level))
     return silences_from_levels(level, threshold, duration)
+
+
+def delivery_note(utt: dict) -> str:
+    """Compact prosody/delivery tags for LLM prompts, or empty string when delivery is typical."""
+    info = utt.get("delivery")
+    if not isinstance(info, dict):
+        return ""
+    tags = [str(tag).strip() for tag in info.get("tags") or [] if str(tag).strip()]
+    if not tags:
+        return ""
+    return " [" + ", ".join(tags) + "]"
+
+
+def attach_delivery_metrics(
+    utts: list[dict], flac_by_clip: dict[int, str] | None = None
+) -> None:
+    """Compute compact per-utterance delivery metrics (relative energy, speaking rate, internal pause).
+
+    Attaches `utt["delivery"]` with `tags` (only notable tags: energetic/quiet, fast/slow)
+    so LLM passes can prefer confident takes and stronger hooks without bloating tokens.
+    """
+    import numpy as np
+
+    levels_by_clip: dict[int, object] = {}
+    for clip_idx, flac in (flac_by_clip or {}).items():
+        if not flac or not os.path.isfile(flac):
+            continue
+        proc = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", flac, "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+            capture_output=True,
+        )
+        if proc.returncode == 0 and len(proc.stdout) >= 2:
+            levels_by_clip[int(clip_idx)] = _frame_levels(np.frombuffer(proc.stdout, dtype=np.int16))
+
+    # First pass: compute per-utterance RMS dB so we can normalize against each clip's median.
+    rms_by_utt: dict[int, float] = {}
+    clip_rms: dict[int, list[float]] = {}
+    step_s = 0.05
+    for idx, utt in enumerate(utts):
+        clip_idx = int(utt.get("clip", -1))
+        lvl = levels_by_clip.get(clip_idx)
+        if lvl is None or len(lvl) == 0:
+            continue
+        s0 = max(0, int(float(utt.get("start", 0.0)) / step_s))
+        s1 = min(len(lvl), max(s0 + 1, int(round(float(utt.get("end", 0.0)) / step_s))))
+        if s1 > s0:
+            slice_db = lvl[s0:s1]
+            heard = slice_db[slice_db > -70.0]
+            val = float(np.mean(heard)) if len(heard) else float(np.mean(slice_db))
+            rms_by_utt[idx] = val
+            clip_rms.setdefault(clip_idx, []).append(val)
+
+    clip_median = {
+        clip_idx: float(np.median(vals))
+        for clip_idx, vals in clip_rms.items()
+        if len(vals) >= 2
+    }
+
+    for idx, utt in enumerate(utts):
+        tags: list[str] = []
+        info: dict = {}
+        clip_idx = int(utt.get("clip", -1))
+        if idx in rms_by_utt and clip_idx in clip_median:
+            delta_db = round(rms_by_utt[idx] - clip_median[clip_idx], 1)
+            info["energy_db"] = delta_db
+            if delta_db >= 3.0:
+                tags.append("energetic")
+            elif delta_db <= -3.5:
+                tags.append("quiet")
+
+        words = utt.get("words") or []
+        start = float(utt.get("start", 0.0))
+        end = float(utt.get("end", 0.0))
+        dur = max(0.0, end - start)
+        word_count = len(words) if words else len(str(utt.get("text") or "").split())
+        if word_count >= 4 and dur >= 0.8:
+            wpm = round(word_count / dur * 60.0, 1)
+            info["wpm"] = wpm
+            if wpm >= 200.0:
+                tags.append("fast")
+            elif wpm <= 100.0:
+                tags.append("slow")
+
+        if len(words) >= 2:
+            max_gap = max(
+                max(0.0, float(words[k + 1]["start"]) - float(words[k]["end"]))
+                for k in range(len(words) - 1)
+            )
+            info["max_gap"] = round(max_gap, 2)
+
+        if tags:
+            info["tags"] = tags
+        if info:
+            utt["delivery"] = info
 
 
 def extract_audio(path: str, dst: str) -> None:
@@ -514,9 +667,12 @@ def vaapi_device() -> str | None:
 LOUDNESS_I = -16.0
 LOUDNESS_TP = -1.5
 LOUDNESS_LRA = 11.0
-# Rumble below the voice goes, and steady hiss comes down a little. This is
-# meant to be heard as a quieter room, not as processing.
-CLEAN_FILTER = "highpass=f=70,afftdn=nr=8:nf=-50:tn=1"
+# Rumble below the voice goes, steady hiss comes down, and gentle dynamics keep speech broadcast-ready.
+CLEAN_FILTER = (
+    "highpass=f=70,afftdn=nr=8:nf=-50:tn=1,"
+    "acompressor=threshold=-20dB:ratio=2.5:attack=15:release=120:makeup=2,"
+    "alimiter=limit=0.95"
+)
 # Quieter than this is silence or a card. There is no level to bring up.
 QUIETEST_SOUND = -60.0
 
@@ -828,7 +984,7 @@ def cut_pieces(
 
         multicam_clips = set(angle_groups(clips).keys())
         # B-roll laid over a line wins the picture. The other camera shows around it.
-        for window in angle_windows(angles, lines or [], segments, clips):
+        for window in angle_windows(angles, lines or [], segments, clips, lcut=0.35):
             by_segment.setdefault(int(window["segment"]), []).append(window)
 
     def plain(clip: dict) -> bool:
@@ -1179,7 +1335,7 @@ def render_args(
     return args
 
 
-ZOOM_NAMES = ("off", "auto", "cuts", "push", "lines")
+ZOOM_NAMES = ("off", "subtle", "medium", "bold", "auto", "cuts", "push", "lines")
 RESOLUTIONS = ("source", "2160p", "1440p", "1080p", "720p")
 ASPECTS = ("source", "landscape", "portrait")
 

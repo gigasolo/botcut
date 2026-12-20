@@ -59,6 +59,11 @@ class Backend : public QObject {
     Q_PROPERTY(QString aspect READ aspect WRITE setAspect NOTIFY aspectChanged)
     Q_PROPERTY(bool pip READ pip WRITE setPip NOTIFY pipChanged)
     Q_PROPERTY(QString preset READ preset NOTIFY presetChanged)
+    Q_PROPERTY(QString sttMode READ sttMode WRITE setSttMode NOTIFY sttModeChanged)
+    Q_PROPERTY(QString musicPath READ musicPath WRITE setMusicPath NOTIFY musicPathChanged)
+    Q_PROPERTY(QString captionStyle READ captionStyle WRITE setCaptionStyle NOTIFY captionStyleChanged)
+    Q_PROPERTY(bool canUndoShots READ canUndoShots NOTIFY undoShotsChanged)
+    Q_PROPERTY(bool canUndoLines READ canUndoLines NOTIFY undoLinesChanged)
     Q_PROPERTY(QVariantList covers READ covers NOTIFY coversChanged)
     // The tray files that are a second camera on a take another file filmed.
     Q_PROPERTY(QStringList angleFiles READ angleFiles NOTIFY trayChanged)
@@ -133,6 +138,11 @@ public:
     QString aspect() const { return m_aspect; }
     bool pip() const { return m_pip; }
     QString preset() const { return m_preset; }
+    QString sttMode() const { return m_sttMode; }
+    QString musicPath() const { return m_musicPath; }
+    QString captionStyle() const { return m_captionStyle; }
+    bool canUndoShots() const { return !m_shotUndo.isEmpty(); }
+    bool canUndoLines() const { return !m_lineUndo.isEmpty(); }
     QVariantList covers() const { return m_covers; }
     QStringList angleFiles() const;
     QVariantList angles() const { return m_angles; }
@@ -166,6 +176,9 @@ public:
     void setResolution(const QString &value);
     void setAspect(const QString &value);
     void setPip(bool value);
+    void setSttMode(const QString &mode);
+    void setMusicPath(const QString &path);
+    void setCaptionStyle(const QString &style);
     Q_INVOKABLE void applyPreset(const QString &preset);
     void setPace(const QString &pace);
     void setIntent(const QString &intent);
@@ -188,7 +201,12 @@ public:
     Q_INVOKABLE bool trayThumbPending(const QString &path) const;
     int trayThumbRevision() const { return m_trayThumbRevision; }
     Q_INVOKABLE void moveTray(int delta);
+    Q_INVOKABLE void moveTrayTo(int from, int to);
     Q_INVOKABLE void removeTray();
+    Q_INVOKABLE bool relinkTrayFile(int index, const QString &newPath);
+    Q_INVOKABLE void undoShots();
+    Q_INVOKABLE void undoLines();
+    Q_INVOKABLE int playheadLineIndex(double displaySec) const;
     // Rename a source file on disk (preserving its folder and extension) and update all references.
     Q_INVOKABLE bool renameTrayFile(int index, const QString &newBaseName);
     // Rename the output movie (and matching sidecars) to match a new title.
@@ -233,6 +251,8 @@ public:
     // Re-encode a hand-trimmed plan from its cuts.json. An untouched plan copies instead.
     Q_INVOKABLE void exportPlan();
     Q_INVOKABLE void writeCaptions();
+    Q_INVOKABLE void writeCaptionsStyled(const QString &style, bool burn = false,
+                                         const QString &lowerThird = QString());
     Q_INVOKABLE void makeShort();
     // Re-render the current cut directly from source clips at the chosen resolution and aspect ratio.
     Q_INVOKABLE void rerenderExport(const QString &resolution, const QString &aspect);
@@ -291,6 +311,11 @@ signals:
     void aspectChanged();
     void pipChanged();
     void presetChanged();
+    void sttModeChanged();
+    void musicPathChanged();
+    void captionStyleChanged();
+    void undoShotsChanged();
+    void undoLinesChanged();
     void coversChanged();
     void reviewChanged();
     void cutClipsChanged();
@@ -341,15 +366,28 @@ private:
     void adoptProjectTray();
     void pruneProjects() const;
     void startThumbs();
-    void stopThumbs();
+    void stopThumbs(bool waitForExit = false);
     struct TrayThumbEntry {
         qint64 size = -1;
         qint64 mtimeMs = -1;
         QString file;
     };
+    struct ShotSnapshot {
+        QStringList tray;
+        int trayIndex = -1;
+        QSet<QString> brollFiles;
+        QSet<QString> angleFiles;
+    };
+    struct LineSnapshot {
+        QVariantList selects;
+        QVariantList covers;
+        QVariantList angles;
+    };
+    void recordShotUndo();
+    void recordLineUndo();
 
     void scheduleTrayThumbs();
-    void stopTrayThumbs();
+    void stopTrayThumbs(bool waitForExit = false);
     static bool trayThumbFresh(const TrayThumbEntry &entry, const QFileInfo &info);
     void revealNextThumb();
     void wireFilePicker();
@@ -444,6 +482,11 @@ private:
     QString m_aspect = QStringLiteral("source");
     bool m_pip = false;
     QString m_preset = QStringLiteral("custom");
+    QString m_sttMode = QStringLiteral("xai");
+    QString m_musicPath;
+    QString m_captionStyle = QStringLiteral("srt");
+    QList<ShotSnapshot> m_shotUndo;
+    QList<LineSnapshot> m_lineUndo;
     QString m_pace = QStringLiteral("open");
     QString m_planCuts;
     QString m_planMovie;

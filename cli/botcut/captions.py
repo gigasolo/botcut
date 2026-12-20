@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import subprocess
@@ -188,11 +189,12 @@ def to_ass(
     height: int = 1080,
     brand: dict | None = None,
     lower_third: tuple[str, str] | None = None,
+    card_offset: float = 0.0,
 ) -> str:
     """Modern word-highlighted ASS captions sized for landscape or portrait safe zones.
 
     When `lower_third=(name, title)` is given, also emits a clean animated lower-third
-    card in the bottom-left corner from 2.0s to 6.5s.
+    card in the bottom-left corner, shifted past any leading title card (`card_offset`).
     """
     from botcut.brand import DEFAULT_BRAND, hex_to_ass
 
@@ -239,13 +241,15 @@ def to_ass(
         ly = int(height * (0.74 if portrait else 0.84))
         name_y = ly
         title_y = ly + max(30, int(width * 0.027))
+        lt_start = max(2.0, float(card_offset or 0.0) + 1.5) if float(card_offset or 0.0) > 0 else 2.0
+        lt_end = lt_start + 4.5
         events.append(
-            f"Dialogue: 2,{ass_time(2.0)},{ass_time(6.5)},LTName,,0,0,0,,"
+            f"Dialogue: 2,{ass_time(lt_start)},{ass_time(lt_end)},LTName,,0,0,0,,"
             f"{{\\an7\\pos({lx},{name_y})\\fad(350,400)}}{name}"
         )
         if title:
             events.append(
-                f"Dialogue: 2,{ass_time(2.15)},{ass_time(6.5)},LTTitle,,0,0,0,,"
+                f"Dialogue: 2,{ass_time(lt_start + 0.15)},{ass_time(lt_end)},LTTitle,,0,0,0,,"
                 f"{{\\an7\\pos({lx},{title_y})\\fad(350,400)}}{title}"
             )
 
@@ -363,6 +367,7 @@ def burn_args(encoder: str = "x264", device: str | None = None) -> list[str]:
     ]
 
 
+@functools.lru_cache(maxsize=16)
 def ffmpeg_has_filter(name: str) -> bool:
     proc = subprocess.run(
         ["ffmpeg", "-hide_banner", "-filters"],

@@ -190,6 +190,59 @@ Item {
             }
             RowLayout {
                 width: parent.width
+                spacing: 12
+                Switch {
+                    id: settingsFadeSwitch
+                    objectName: "settingsFadeSwitch"
+                    focusPolicy: Qt.NoFocus
+                    enabled: !backend.busy
+                    checked: backend.sceneTransition === "dip"
+                    onClicked: backend.sceneTransition = checked ? "dip" : "off"
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("Fade to black at shot cuts")
+                    color: theme.foreground
+                    opacity: backend.busy ? 0.38 : 1
+                    font.pixelSize: 13
+                    wrapMode: Text.WordWrap
+                }
+            }
+            RowLayout {
+                width: parent.width
+                spacing: 8
+                Label {
+                    text: qsTr("Transcription")
+                    color: theme.foreground
+                    font.pixelSize: 13
+                }
+                Item { Layout.fillWidth: true }
+                Repeater {
+                    model: [
+                        { value: "xai", word: qsTr("xAI Cloud") },
+                        { value: "local", word: qsTr("Local Whisper") }
+                    ]
+                    ActionButton {
+                        required property var modelData
+                        text: modelData.word
+                        filled: ((backend && backend.sttMode !== undefined) ? backend.sttMode : "xai") === modelData.value
+                        enabled: !backend.busy
+                        onClicked: if (backend && backend.sttMode !== undefined) backend.sttMode = modelData.value
+                    }
+                }
+            }
+            Label {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                color: theme.foreground
+                opacity: 0.62
+                font.pixelSize: 12
+                text: ((backend && backend.sttMode !== undefined) ? backend.sttMode : "xai") === "local"
+                      ? qsTr("Local Whisper transcribes offline on this machine without an xAI API key.")
+                      : qsTr("xAI Cloud transcribes faster in the cloud; Local Whisper works offline without an API key.")
+            }
+            RowLayout {
+                width: parent.width
                 spacing: 8
                 Label {
                     text: qsTr("Zoom")
@@ -246,11 +299,26 @@ Item {
                     ActionButton {
                         required property var modelData
                         text: modelData.word
-                        filled: backend.preset === modelData.value
+                        filled: ((backend && backend.preset !== undefined) ? backend.preset : "") === modelData.value
                         enabled: !backend.busy
-                        onClicked: backend.applyPreset(modelData.value)
+                        onClicked: if (backend && typeof backend.applyPreset === "function") backend.applyPreset(modelData.value)
                     }
                 }
+            }
+            Label {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                color: theme.foreground
+                opacity: 0.62
+                font.pixelSize: 12
+                readonly property string presetValue: (backend && backend.preset !== undefined) ? backend.preset : "custom"
+                text: presetValue === "internal"
+                      ? qsTr("Internal: measured pace, subtle zoom, 1080p — clean for team updates and demos.")
+                      : presetValue === "marketing"
+                        ? qsTr("Marketing: tight pace, medium zoom, 1080p — punchy for launches and social.")
+                        : presetValue === "monologue"
+                          ? qsTr("Monologue: open pace, subtle zoom, source format — natural for talking-head essays.")
+                          : qsTr("Sets pace, zoom, and output format together for common video styles.")
             }
             RowLayout {
                 width: parent.width
@@ -311,7 +379,107 @@ Item {
                 checked: Boolean(backend && backend.pip)
                 onClicked: if (backend && backend.pip !== undefined) backend.pip = checked
             }
+            RowLayout {
+                width: parent.width
+                spacing: 6
+                Label {
+                    text: qsTr("Captions")
+                    color: theme.foreground
+                    font.pixelSize: 13
+                }
+                Item { Layout.fillWidth: true }
+                Repeater {
+                    model: [
+                        { value: "srt", word: qsTr("SRT") },
+                        { value: "social", word: qsTr("Social ASS") },
+                        { value: "burn", word: qsTr("Burn in") }
+                    ]
+                    ActionButton {
+                        required property var modelData
+                        text: modelData.word
+                        filled: ((backend && backend.captionStyle !== undefined) ? backend.captionStyle : "srt") === modelData.value
+                        enabled: !backend.busy
+                        onClicked: if (backend && backend.captionStyle !== undefined) backend.captionStyle = modelData.value
+                    }
+                }
+            }
+            Label {
+                width: parent.width
+                text: qsTr("Background music")
+                color: theme.foreground
+                font.pixelSize: 13
+            }
+            RowLayout {
+                width: parent.width
+                spacing: 8
+                Rectangle {
+                    Layout.fillWidth: true
+                    height: 36
+                    radius: theme.radius
+                    color: theme.background
+                    border.width: musicField.activeFocus ? 1 : 0
+                    border.color: theme.accent
+                    TextInput {
+                        id: musicField
+                        objectName: "musicPathField"
+                        anchors.fill: parent
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 12
+                        verticalAlignment: Text.AlignVCenter
+                        color: theme.foreground
+                        font.pixelSize: 13
+                        clip: true
+                        selectByMouse: true
+                        enabled: !backend.busy
+                        Component.onCompleted: {
+                            text = (backend && backend.musicPath !== undefined) ? backend.musicPath : ""
+                            cursorPosition = 0
+                        }
+                        onTextEdited: if (backend && backend.musicPath !== undefined) backend.musicPath = text
+                        onAccepted: {
+                            if (backend && backend.musicPath !== undefined)
+                                backend.musicPath = text
+                            focus = false
+                        }
+                    }
+                    Label {
+                        anchors.fill: musicField
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 12
+                        visible: musicField.text === ""
+                        text: qsTr("Optional path to .mp3 / .wav music bed (auto-ducked)")
+                        color: theme.foreground
+                        opacity: 0.38
+                        font.pixelSize: 12
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideRight
+                    }
+                }
+                ActionButton {
+                    objectName: "clearMusicButton"
+                    text: qsTr("Clear")
+                    visible: musicField.text !== ""
+                    enabled: !backend.busy
+                    onClicked: {
+                        musicField.text = ""
+                        if (backend && backend.musicPath !== undefined)
+                            backend.musicPath = ""
+                    }
+                }
+            }
         }
+        }
+
+        Connections {
+            target: backend
+            ignoreUnknownSignals: true
+            function onMusicPathChanged() {
+                if (backend && backend.musicPath !== undefined && musicField.text !== backend.musicPath) {
+                    musicField.text = backend.musicPath
+                    if (!musicField.activeFocus)
+                        musicField.cursorPosition = 0
+                }
+            }
         }
 
         RowLayout {

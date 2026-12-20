@@ -29,7 +29,7 @@ DEADBAND = 0.015
 
 
 def _frame_stats(image_path: str) -> dict | None:
-    """Mean/std luminance, HSV saturation, and RGB channel means in [0, 1]."""
+    """Mean/std luminance, HSV saturation, RGB channel means in [0, 1], plus optional face ROI stats."""
     os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
     try:
         import cv2
@@ -44,7 +44,7 @@ def _frame_stats(image_path: str) -> dict | None:
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV).astype(np.float32) / 255.0
     luma = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
-    return {
+    stats = {
         "luma_mean": float(np.mean(luma)),
         "luma_std": float(np.std(luma)),
         "sat_mean": float(np.mean(hsv[:, :, 1])),
@@ -52,10 +52,31 @@ def _frame_stats(image_path: str) -> dict | None:
         "g_mean": float(np.mean(rgb[:, :, 1])),
         "b_mean": float(np.mean(rgb[:, :, 2])),
     }
+    from botcut.frame import find_face
+
+    face = find_face(image_path)
+    if face:
+        h, w = rgb.shape[:2]
+        x0 = max(0, int(round(face["x"] * w)))
+        y0 = max(0, int(round(face["y"] * h)))
+        x1 = min(w, int(round((face["x"] + face["w"]) * w)))
+        y1 = min(h, int(round((face["y"] + face["h"]) * h)))
+        if (x1 - x0) >= 4 and (y1 - y0) >= 4:
+            f_rgb = rgb[y0:y1, x0:x1]
+            f_luma = luma[y0:y1, x0:x1]
+            stats["face_luma_mean"] = float(np.mean(f_luma))
+            stats["face_r_mean"] = float(np.mean(f_rgb[:, :, 0]))
+            stats["face_g_mean"] = float(np.mean(f_rgb[:, :, 1]))
+            stats["face_b_mean"] = float(np.mean(f_rgb[:, :, 2]))
+    return stats
 
 
 def compute_match(ref_samples: list[dict], cam_samples: list[dict]) -> dict | None:
-    """Compute gentle eq + colorbalance parameters that bring `cam` closer to `ref`."""
+    """Compute gentle eq + colorbalance parameters that bring `cam` closer to `ref`.
+
+    When face ROI stats are present on both cameras, prioritizes skin/face luma and
+    white balance (65% face ROI, 35% global) so wide-vs-close angles match skin tones.
+    """
     import numpy as np
 
     if not ref_samples or not cam_samples:
@@ -66,6 +87,14 @@ def compute_match(ref_samples: list[dict], cam_samples: list[dict]) -> dict | No
     cam_std = float(np.median([s["luma_std"] for s in cam_samples]))
     ref_sat = float(np.median([s["sat_mean"] for s in ref_samples]))
     cam_sat = float(np.median([s["sat_mean"] for s in cam_samples]))
+
+    ref_face = [s for s in ref_samples if "face_luma_mean" in s]
+    cam_face = [s for s in cam_samples if "face_luma_mean" in s]
+    if ref_face and cam_face:
+        ref_fl = float(np.median([s["face_luma_mean"] for s in ref_face]))
+        cam_fl = float(np.median([s["face_luma_mean"] for s in cam_face]))
+        ref_l = 0.65 * ref_fl + 0.35 * ref_l
+        cam_l = 0.65 * cam_fl + 0.35 * cam_l
 
     brightness = max(-MAX_BRIGHTNESS, min(MAX_BRIGHTNESS, ref_l - cam_l))
     contrast = max(MIN_CONTRAST, min(MAX_CONTRAST, ref_std / max(0.05, cam_std)))
@@ -82,6 +111,19 @@ def compute_match(ref_samples: list[dict], cam_samples: list[dict]) -> dict | No
         float(np.median([s["g_mean"] for s in cam_samples])),
         float(np.median([s["b_mean"] for s in cam_samples])),
     ])
+    if ref_face and cam_face:
+        ref_frgb = np.array([
+            float(np.median([s["face_r_mean"] for s in ref_face])),
+            float(np.median([s["face_g_mean"] for s in ref_face])),
+            float(np.median([s["face_b_mean"] for s in ref_face])),
+        ])
+        cam_frgb = np.array([
+            float(np.median([s["face_r_mean"] for s in cam_face])),
+            float(np.median([s["face_g_mean"] for s in cam_face])),
+            float(np.median([s["face_b_mean"] for s in cam_face])),
+        ])
+        ref_rgb = 0.65 * ref_frgb + 0.35 * ref_rgb
+        cam_rgb = 0.65 * cam_frgb + 0.35 * cam_rgb
     # Normalize each camera by its own mean RGB so white balance is decoupled from exposure.
     ref_norm = ref_rgb / max(0.05, float(ref_rgb.mean()))
     cam_norm = cam_rgb / max(0.05, float(cam_rgb.mean()))

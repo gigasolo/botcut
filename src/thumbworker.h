@@ -32,23 +32,24 @@ private:
     std::shared_ptr<std::atomic<bool>> m_cancel = std::make_shared<std::atomic<bool>>(false);
 };
 
-// One still for a shot row, at 1 second, off the UI thread.
+// One still for a shot row, at 1 second, saved off the UI thread.
 class TrayThumbWorker : public QThread {
     Q_OBJECT
 
 public:
-    explicit TrayThumbWorker(QString path, QObject *parent = nullptr)
-        : QThread(parent), m_path(std::move(path)) {}
+    TrayThumbWorker(QString path, QString destJpeg, QObject *parent = nullptr)
+        : QThread(parent), m_path(std::move(path)), m_destJpeg(std::move(destJpeg)) {}
 
     void requestStop();
 
 signals:
-    void grabbed(const QString &path, const QImage &image);
+    void grabbed(const QString &path, const QString &jpeg, bool saved);
 
 protected:
     void run() override;
 
 private:
     QString m_path;
+    QString m_destJpeg;
     std::shared_ptr<std::atomic<bool>> m_cancel = std::make_shared<std::atomic<bool>>(false);
 };

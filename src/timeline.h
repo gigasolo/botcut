@@ -136,7 +136,7 @@ public:
     // Where a released handle parks. An out-point stays strictly inside its block.
     Q_INVOKABLE double playheadForEdge(int index, bool startEdge) const;
 
-    Q_INVOKABLE void split(double) {}
+    Q_INVOKABLE void split(double t);
     Q_INVOKABLE void moveEdge(int index, bool startEdge, double t);
     Q_INVOKABLE void moveEdgeBy(int index, bool startEdge, double delta);
     Q_INVOKABLE void trimTo(double t, bool startEdge);

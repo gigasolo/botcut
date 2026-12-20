@@ -184,7 +184,12 @@ def find_faces(work: str, clips: list[dict], is_spoken) -> None:
             # A third of the way in, past the moment of sitting down.
             at = max(0.0, float(clip.get("duration") or 0) / 3)
             if grab_still(clip["path"], at, still):
-                ok, face = _ask_face(still)
+                # Prefer local YuNet face detection to avoid cloud vision LLM calls; fall back when needed.
+                local = find_face(still) if os.environ.get("BOTCUT_FAKE") != "1" else None
+                if local is not None:
+                    ok, face = True, local
+                else:
+                    ok, face = _ask_face(still)
                 if ok:
                     Path(cache).write_text(json.dumps({"face": face}) + "\n")
         if face:
@@ -200,22 +205,42 @@ def find_faces(work: str, clips: list[dict], is_spoken) -> None:
         pool.shutdown(wait=True)
 
 
+# Temporal smoothing window (seconds) and deadzone (fraction of frame) for per-line face tracking.
+FACE_SMOOTH_WINDOW = 6.0
+FACE_DEADZONE = 0.025
+
+
 def focus(clip: dict, at: float | None = None) -> tuple[float, float]:
     """The point to hold in frame: the middle of the face, or where a talking head usually is.
 
     `at` is the moment of the shot being framed. When faces were found along
-    the shot, the nearest one in time is used, so a speaker who has moved is
-    still the middle of the picture.
+    the shot, nearby detections are temporally smoothed and small jitters
+    within `FACE_DEADZONE` of the clip's anchor face are damped out.
     """
+    face = parse_face({"found": True, **face}) if isinstance(face := clip.get("face"), dict) else None
+    anchor = (face["x"] + face["w"] / 2, face["y"] + face["h"] / 2) if face else None
     seen = clip.get("faces") or []
     if at is not None and seen:
-        when, cx, cy = min(seen, key=lambda row: abs(float(row[0]) - at))
-        if abs(float(when) - at) <= FACE_REACH:
-            return float(cx), float(cy)
-    face = parse_face({"found": True, **face}) if isinstance(face := clip.get("face"), dict) else None
-    if not face:
+        nearest_when, nearest_cx, nearest_cy = min(seen, key=lambda row: abs(float(row[0]) - at))
+        if abs(float(nearest_when) - at) <= FACE_REACH:
+            nearby = [
+                (float(row[0]), float(row[1]), float(row[2]))
+                for row in seen
+                if abs(float(row[0]) - float(nearest_when)) <= FACE_SMOOTH_WINDOW
+            ]
+            if len(nearby) == 1:
+                cx, cy = float(nearest_cx), float(nearest_cy)
+            else:
+                weights = [1.0 / (1.0 + abs(t - at)) for t, _x, _y in nearby]
+                wsum = sum(weights)
+                cx = sum(w * x for w, (_t, x, _y) in zip(weights, nearby)) / wsum
+                cy = sum(w * y for w, (_t, _x, y) in zip(weights, nearby)) / wsum
+            if anchor is not None and abs(cx - anchor[0]) <= FACE_DEADZONE and abs(cy - anchor[1]) <= FACE_DEADZONE:
+                return anchor
+            return round(cx, 4), round(cy, 4)
+    if anchor is None:
         return DEFAULT_FOCUS
-    return face["x"] + face["w"] / 2, face["y"] + face["h"] / 2
+    return anchor
 
 
 _MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "face_detection_yunet_2023mar.onnx")

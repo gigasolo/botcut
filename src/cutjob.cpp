@@ -113,7 +113,8 @@ CutLaunch cutRunLaunch(const QStringList &files, const QString &mode, const QStr
                        const QString &intent, bool decide, const QString &sceneTransition,
                        double maxPause, const QStringList &brollFiles, bool brollMix, const QString &zoom,
                        const QStringList &angleFiles, const QString &resolution,
-                       const QString &aspect, bool pip, const QString &liveTitle) {
+                       const QString &aspect, bool pip, const QString &liveTitle,
+                       const QString &stt, const QString &music, const QString &preset) {
     if (files.isEmpty())
         return {QString(), {}, QStringLiteral("Add a video first")};
     if (mode != QLatin1String("speech") && mode != QLatin1String("assemble"))
@@ -126,6 +127,8 @@ CutLaunch cutRunLaunch(const QStringList &files, const QString &mode, const QStr
     tail << QStringLiteral("--intent") << movie;
     tail << QStringLiteral("--scene-transition") << sceneTransitionValue(sceneTransition);
     tail << QStringLiteral("--max-pause") << QString::number(maxPause);
+    if (stt == QLatin1String("local"))
+        tail << QStringLiteral("--stt") << QStringLiteral("local");
     // Assemble plays every file in order, so a B-roll mark only goes with a spoken cut.
     if (mode == QLatin1String("speech")) {
         for (const QString &path : brollFiles) {
@@ -151,6 +154,10 @@ CutLaunch cutRunLaunch(const QStringList &files, const QString &mode, const QStr
         tail << QStringLiteral("--pip");
     if (!liveTitle.simplified().isEmpty())
         tail << QStringLiteral("--live-title") << liveTitle.simplified();
+    if (!music.trimmed().isEmpty())
+        tail << QStringLiteral("--music") << music.trimmed();
+    if (!preset.trimmed().isEmpty() && preset != QLatin1String("custom"))
+        tail << QStringLiteral("--preset") << preset.trimmed();
     if (decide)
         tail << QStringLiteral("--decide");
     return launchTool(tail, botcutCli, uv, cliProject);
@@ -159,7 +166,8 @@ CutLaunch cutRunLaunch(const QStringList &files, const QString &mode, const QStr
 CutLaunch cutRenderLaunch(const QString &outDir, const QString &botcutCli, const QString &uv,
                           const QString &cliProject, const QString &sceneTransition, bool brollMix,
                           const QString &zoom, const QString &resolution, const QString &aspect,
-                          const QString &outFile, bool pip, const QString &liveTitle) {
+                          const QString &outFile, bool pip, const QString &liveTitle,
+                          const QString &music) {
     if (outDir.isEmpty())
         return {QString(), {}, QStringLiteral("No output directory")};
     QStringList tail{QStringLiteral("render"), outDir, QStringLiteral("--scene-transition"),
@@ -176,16 +184,25 @@ CutLaunch cutRenderLaunch(const QString &outDir, const QString &botcutCli, const
         tail << QStringLiteral("--pip");
     if (!liveTitle.simplified().isEmpty())
         tail << QStringLiteral("--live-title") << liveTitle.simplified();
+    if (!music.trimmed().isEmpty())
+        tail << QStringLiteral("--music") << music.trimmed();
     if (!outFile.trimmed().isEmpty())
         tail << QStringLiteral("--out-file") << outFile.trimmed();
     return launchTool(tail, botcutCli, uv, cliProject);
 }
 
 CutLaunch cutCaptionsLaunch(const QString &cutsPath, const QString &botcutCli, const QString &uv,
-                            const QString &cliProject) {
+                            const QString &cliProject, const QString &style, bool burn,
+                            const QString &lowerThird) {
     if (cutsPath.isEmpty())
         return {QString(), {}, QStringLiteral("No cuts.json")};
-    const QStringList tail{QStringLiteral("captions"), cutsPath};
+    QStringList tail{QStringLiteral("captions"), cutsPath};
+    if (style == QLatin1String("social"))
+        tail << QStringLiteral("--style") << QStringLiteral("social");
+    if (burn)
+        tail << QStringLiteral("--burn");
+    if (!lowerThird.simplified().isEmpty())
+        tail << QStringLiteral("--lower-third") << lowerThird.simplified();
     return launchTool(tail, botcutCli, uv, cliProject);
 }
 

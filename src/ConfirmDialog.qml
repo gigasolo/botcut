@@ -11,7 +11,7 @@ Item {
 
     onVisibleChanged: {
         if (visible)
-            confirmButton.forceActiveFocus()
+            cancelButton.forceActiveFocus()
     }
 
     Rectangle {
@@ -57,8 +57,11 @@ Item {
                 spacing: 8
                 Item { Layout.fillWidth: true }
                 ActionButton {
+                    id: cancelButton
                     text: qsTr("Keep this list")
                     focusPolicy: Qt.TabFocus
+                    Keys.onReturnPressed: clicked()
+                    Keys.onEnterPressed: clicked()
                     onClicked: host.confirmCutOpen = false
                 }
                 ActionButton {

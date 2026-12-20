@@ -128,11 +128,23 @@ def transcribe_xai(flac: str, terms: list[str] | tuple[str, ...] = ()) -> dict:
 
 
 @functools.lru_cache(maxsize=1)
-def _whisper_model(model: str, device: str = "cpu", compute_type: str = "int8"):
+def _whisper_model(model: str, device: str = "auto", compute_type: str = "default"):
     try:
         from faster_whisper import WhisperModel
     except ImportError as exc:
         raise SystemExit("Install local STT: uv sync --extra local") from exc
+    if device == "auto":
+        try:
+            import ctranslate2
+
+            if ctranslate2.get_cuda_device_count() > 0:
+                try:
+                    return WhisperModel(model, device="cuda", compute_type="float16")
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return WhisperModel(model, device="cpu", compute_type="int8")
     return WhisperModel(model, device=device, compute_type=compute_type)
 
 
@@ -140,7 +152,7 @@ def transcribe_local(
     flac: str, model: str, stem: str, terms: list[str] | tuple[str, ...] = ()
 ) -> dict:
     started = time.perf_counter()
-    whisper = _whisper_model(model, "cpu", "int8")
+    whisper = _whisper_model(model, "auto", "default")
     segments, info = whisper.transcribe(
         flac,
         language="en",

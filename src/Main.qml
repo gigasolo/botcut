@@ -956,7 +956,13 @@ ApplicationWindow {
                 } else {
                     // A leftover line end, plan end, or cut end would pause Raw.
                     endCutChain();
-                    linePlayStart = 0;
+                    var startMs = 0;
+                    if (currentLine >= 0 && currentLine < backend.selects.length) {
+                        var selectedLine = backend.selects[currentLine];
+                        if (selectedLine && selectedLine.start !== undefined && isFinite(Number(selectedLine.start)))
+                            startMs = Math.max(0, Math.round(Number(selectedLine.start) * 1000));
+                    }
+                    linePlayStart = startMs;
                     linePlayEnd = -1;
                     linePreview = false;
                     lineHold = false;
@@ -1197,6 +1203,14 @@ ApplicationWindow {
     }
 
     Shortcut {
+        sequence: "S"
+        context: Qt.ApplicationShortcut
+        autoRepeat: false
+        enabled: win.editing && !backend.busy && backend.planCut
+        onActivated: backend.plan.split(editBar.playheadSec)
+    }
+
+    Shortcut {
         sequence: "Z"
         context: Qt.ApplicationShortcut
         autoRepeat: false
@@ -1207,10 +1221,20 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+Z"
         context: Qt.ApplicationShortcut
-        enabled: win.editing && timeline.canUndo
+        enabled: (win.editing && timeline.canUndo)
+                 || (win.shotKeys && Boolean(backend && backend.canUndoShots))
+                 || (win.lineKeys && Boolean(backend && backend.canUndoLines))
         onActivated: {
-            timeline.undo();
-            win.showNotice(qsTr("Undone."));
+            if (win.editing && timeline.canUndo) {
+                timeline.undo();
+                win.showNotice(qsTr("Undone."));
+            } else if (win.shotKeys && backend && backend.canUndoShots && typeof backend.undoShots === "function") {
+                backend.undoShots();
+                win.showNotice(qsTr("Undone."));
+            } else if (win.lineKeys && backend && backend.canUndoLines && typeof backend.undoLines === "function") {
+                backend.undoLines();
+                win.showNotice(qsTr("Undone."));
+            }
         }
     }
 
@@ -1429,7 +1453,8 @@ ApplicationWindow {
         DropArea {
             id: dropTarget
             anchors.fill: parent
-            enabled: win.gathering && !win.dialogUp && !backend.busy
+            enabled: win.gathering && (win.viewStep === "shots" || backend.tray.length === 0)
+                     && !win.dialogUp && !backend.busy
             onDropped: (drop) => {
                 backend.addDropped(drop.urls);
                 drop.accept(Qt.CopyAction);
@@ -1544,6 +1569,54 @@ ApplicationWindow {
                                 enabled: win.hasVideo || win.previewing
                                 cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                                 onClicked: togglePlay()
+                            }
+                            Rectangle {
+                                objectName: "dropHighlight"
+                                anchors.fill: parent
+                                z: 3
+                                visible: dropTarget.containsDrag
+                                radius: theme.radius
+                                color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.14)
+                                border.width: 2
+                                border.color: theme.accent
+                            }
+                            // Surface playback failures over the black rectangle instead of silent black.
+                            Rectangle {
+                                objectName: "playbackErrorBanner"
+                                visible: movie.playbackError !== "" && (win.hasVideo || win.previewing)
+                                z: 3
+                                anchors.centerIn: parent
+                                width: Math.min(playbackErrorRow.implicitWidth + 24, Math.max(180, parent.width - 48))
+                                height: playbackErrorRow.implicitHeight + 16
+                                radius: theme.radius
+                                color: Qt.rgba(0, 0, 0, 0.82)
+                                border.width: 1
+                                border.color: theme.accent
+                                RowLayout {
+                                    id: playbackErrorRow
+                                    anchors.fill: parent
+                                    anchors.margins: 8
+                                    spacing: 8
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: qsTr("Playback error: %1").arg(movie.playbackError)
+                                        color: "white"
+                                        font.pixelSize: 13
+                                        wrapMode: Text.WordWrap
+                                    }
+                                    Label {
+                                        text: "×"
+                                        color: theme.accent
+                                        font.pixelSize: 16
+                                        font.weight: Font.DemiBold
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            anchors.margins: -6
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: movie.playbackError = ""
+                                        }
+                                    }
+                                }
                             }
                             Column {
                                 visible: win.gathering && backend.tray.length === 0
@@ -1720,8 +1793,8 @@ ApplicationWindow {
                         Layout.leftMargin: 12
                         Layout.rightMargin: 12
                         Layout.bottomMargin: editBar.visible ? 8 : 12
-                        Layout.preferredHeight: 36
-                        Layout.minimumHeight: 36
+                        Layout.preferredHeight: cutRow.implicitHeight
+                        Layout.minimumHeight: cutRow.implicitHeight
                     }
 
                     EditBar {
@@ -1795,6 +1868,36 @@ ApplicationWindow {
                         font.pixelSize: 13
                         wrapMode: Text.WordWrap
                         verticalAlignment: Text.AlignVCenter
+                    }
+
+                    Rectangle {
+                        id: dismissNoticeButton
+                        objectName: "dismissNoticeButton"
+                        visible: !win.running && (win.noticeText !== "" || backend.lastError !== "")
+                        Layout.alignment: Qt.AlignVCenter
+                        Layout.preferredWidth: 24
+                        Layout.preferredHeight: 24
+                        radius: Math.max(0, theme.radius - 2)
+                        color: dismissHover.hovered ? theme.hover : "transparent"
+                        HoverHandler { id: dismissHover }
+                        Label {
+                            anchors.centerIn: parent
+                            text: "×"
+                            color: theme.foreground
+                            opacity: dismissHover.hovered ? 1 : 0.62
+                            font.pixelSize: 15
+                            font.weight: Font.DemiBold
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                noticeTimer.stop();
+                                win.noticeText = "";
+                                if (typeof backend.dismissError === "function")
+                                    backend.dismissError();
+                            }
+                        }
                     }
 
                     // This step's quiet buttons. Show the file comes first after a save.
@@ -1948,7 +2051,7 @@ ApplicationWindow {
                                 radius: 4
                                 color: theme.accent
                                 SequentialAnimation on opacity {
-                                    running: win.running
+                                    running: liveDot.visible && win.running && backend.busy
                                     loops: Animation.Infinite
                                     NumberAnimation { from: 0.35; to: 1.0; duration: 650; easing.type: Easing.InOutSine }
                                     NumberAnimation { from: 1.0; to: 0.35; duration: 650; easing.type: Easing.InOutSine }
@@ -2018,7 +2121,7 @@ ApplicationWindow {
                                         color: theme.foreground
                                         opacity: 0.42
                                         NumberAnimation on x {
-                                            running: shimmer.visible
+                                            running: shimmer.visible && backend.busy
                                             loops: Animation.Infinite
                                             from: -shimmer.width
                                             to: segTrack.width + shimmer.width

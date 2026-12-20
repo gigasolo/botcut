@@ -27,7 +27,7 @@ HIGHLIGHT_SCHEMA = {
 }
 
 
-def pick_highlight(utts: list[dict]) -> dict:
+def pick_highlight(utts: list[dict], *, intent: str = "") -> dict:
     if os.environ.get("BOTCUT_FAKE") == "1":
         ids = [int(utt["id"]) for utt in utts]
         if not ids:
@@ -41,11 +41,16 @@ def pick_highlight(utts: list[dict]) -> dict:
             {
                 "role": "system",
                 "content": (
-                    "Choose one contiguous highlight from these kept takes. "
-                    "Return a start id, an end id, and a title. Never return timestamps."
+                    "You are cutting one vertical 9:16 social highlight (30-60s) from these kept takes. "
+                    "Choose a single contiguous range with: "
+                    "(1) an immediate hook in the first 3 seconds (a bold claim, surprising insight, tension, or question — never a greeting or setup), "
+                    "(2) high retention and clear momentum throughout with no dead meandering, "
+                    "(3) a self-contained payoff or punchline that makes sense without prior context, and "
+                    "(4) strong alignment with the video's intent when given. "
+                    "Return a start id, an end id, and a punchy title (<=60 chars). Never return timestamps."
                 ),
             },
-            {"role": "user", "content": _user_message(utts)},
+            {"role": "user", "content": _user_message(utts, intent=intent)},
         ],
         HIGHLIGHT_SCHEMA,
         what="a highlight",
@@ -149,7 +154,10 @@ def short_args(
 
             filters.append(f"crop={crop_w}:{height}:{vertical_left(width, height, center)}:0")
     filters.append("scale=1080:1920")
-    filters.append(subtitles_filter(srt_name))
+    if srt_name.lower().endswith(".ass"):
+        filters.append(f"ass={srt_name}")
+    else:
+        filters.append(subtitles_filter(srt_name))
     video_filter = ",".join(filters)
     if encoder == "vaapi":
         # No crop_vaapi in this ffmpeg. Download, crop, draw, then upload.
@@ -208,12 +216,17 @@ def short_args(
     ]
 
 
-def _user_message(utts: list[dict]) -> str:
-    lines = [
-        "Pick one contiguous id range of about 30 to 60 seconds and a title of at most 60 characters.",
-        "If nothing fits that length, still return the best contiguous range.",
-        "",
-    ]
+def _user_message(utts: list[dict], *, intent: str = "") -> str:
+    lines = []
+    if intent and str(intent).strip():
+        lines.append(f"Video intent: {str(intent).strip()}")
+    lines.extend(
+        [
+            "Pick one contiguous id range of about 30 to 60 seconds and a title of at most 60 characters.",
+            "If nothing fits that length, still return the best contiguous range.",
+            "",
+        ]
+    )
     for utt in utts:
         lines.append(f"[{utt['id']}] ({utt['start']:.2f}-{utt['end']:.2f}) {utt['text']}")
     return "\n".join(lines)

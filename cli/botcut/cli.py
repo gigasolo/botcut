@@ -29,9 +29,11 @@ from botcut.captions import (
 from botcut.media import (
     ASPECTS,
     RESOLUTIONS,
+    attach_delivery_metrics,
     cached_still,
     extract_audio,
     ffmpeg_error_detail,
+    grab_stills_batch,
     is_image,
     probe,
     render_percent,
@@ -49,6 +51,7 @@ from botcut.pick import (
     hook_line,
     no_outline,
     outline,
+    pace_max_pause,
     pick,
     play_order,
     read_shoot,
@@ -304,7 +307,7 @@ def main(argv: list[str] | None = None) -> None:
     render_p.add_argument(
         "--scene-transition",
         choices=("dip", "off"),
-        default="dip",
+        default=None,
         help="dip through black between source files, or cut",
     )
     render_p.add_argument(
@@ -478,9 +481,10 @@ def main(argv: list[str] | None = None) -> None:
                 render_extra["music"] = args.music
             if args.live_title is not None:
                 render_extra["live_title"] = args.live_title
+            if args.scene_transition is not None:
+                render_extra["scene_transition"] = args.scene_transition
             render_saved(
                 args.cuts,
-                scene_transition=args.scene_transition,
                 broll_sound=args.b_roll_sound,
                 zoom=args.zoom,
                 **render_extra,
@@ -699,9 +703,12 @@ def run(
     ]
     clock.lap("read")
     broll_list = [(index, clip) for index, clip in enumerate(clips) if is_broll(clip)]
-    if broll_list:
+
+    def _collect_all_beats() -> dict[int, list]:
+        found: dict[int, list] = {}
+        if not broll_list:
+            return found
         print("Reading beats", flush=True)
-        # B-roll is picture. It is not transcribed and never becomes a line.
         for (index, _clip), beats in zip(
             broll_list,
             _pool_map(
@@ -709,8 +716,17 @@ def run(
                 broll_list,
             ),
         ):
-            beats_by_clip[index] = beats
-        clock.lap("beats")
+            found[index] = beats
+        return found
+
+    # Overlap B-roll scene_changes with STT transcription since they operate on disjoint files.
+    beats_pool = None
+    beats_future = None
+    if broll_list:
+        from concurrent.futures import ThreadPoolExecutor
+
+        beats_pool = ThreadPoolExecutor(max_workers=1)
+        beats_future = beats_pool.submit(_collect_all_beats)
 
     def listen(index: int, clip: dict) -> tuple[list, list]:
         stem = Path(clip["path"]).stem
@@ -742,34 +758,46 @@ def run(
         name = Path(speech[count - 1][1]["path"]).name
         print(f"Transcribing {count}/{len(speech)} {name}", flush=True)
 
-    # xAI transcribes several shots at once. Whisper on this machine takes them one by one.
-    workers = 1 if fake or backend == "local" else min(TRANSCRIBE_WORKERS, len(speech))
-    if speech:
-        said(1)
-    if workers <= 1:
-        for count, (index, clip) in enumerate(speech, start=1):
-            if count > 1:
-                said(count)
-            words_by_clip[index], silences_by_clip[index] = listen(index, clip)
-    else:
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
-        pool = ThreadPoolExecutor(max_workers=workers)
-        waiting = {pool.submit(listen, index, clip): index for index, clip in speech}
-        try:
-            for done, future in enumerate(as_completed(waiting), start=1):
-                index = waiting[future]
-                words_by_clip[index], silences_by_clip[index] = future.result()
-                if done < len(speech):
-                    said(done + 1)
-        except BaseException:
-            # One shot failing stops the cut. The shots not yet started are not sent.
-            pool.shutdown(wait=False, cancel_futures=True)
-            raise
+    try:
+        # xAI transcribes several shots at once. Whisper on this machine takes them one by one.
+        workers = 1 if fake or backend == "local" else min(TRANSCRIBE_WORKERS, len(speech))
+        if speech:
+            said(1)
+        if workers <= 1:
+            for count, (index, clip) in enumerate(speech, start=1):
+                if count > 1:
+                    said(count)
+                words_by_clip[index], silences_by_clip[index] = listen(index, clip)
         else:
-            pool.shutdown(wait=True)
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+
+            pool = ThreadPoolExecutor(max_workers=workers)
+            waiting = {pool.submit(listen, index, clip): index for index, clip in speech}
+            try:
+                for done, future in enumerate(as_completed(waiting), start=1):
+                    index = waiting[future]
+                    words_by_clip[index], silences_by_clip[index] = future.result()
+                    if done < len(speech):
+                        said(done + 1)
+            except BaseException:
+                # One shot failing stops the cut. The shots not yet started are not sent.
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
+        if beats_future is not None:
+            beats_by_clip = beats_future.result()
+    finally:
+        if beats_pool is not None:
+            beats_pool.shutdown(wait=False, cancel_futures=True)
 
     utts = utterances(words_by_clip)
+    if speech and not fake:
+        flac_by_clip = {
+            index: os.path.join(work, f"{index}-{Path(clip['path']).stem}.flac")
+            for index, clip in speech
+        }
+        attach_delivery_metrics(utts, flac_by_clip)
     clock.lap("listen")
     movie = intent.strip() or DEFAULT_INTENT
     if speech:
@@ -834,12 +862,39 @@ def run(
     segs = play_order(segs, lines, hook)
     covers: list = []
     covers_reply = ""
-    if beats_by_clip:
+    has_cameras = bool(cameras.groups(clips))
+    stills_dir = os.path.join(work, "stills")
+    if beats_by_clip and has_cameras:
+        from concurrent.futures import ThreadPoolExecutor
+
+        print("Choosing covers", flush=True)
+        par = ThreadPoolExecutor(max_workers=2)
+        try:
+            cov_fut = par.submit(
+                choose_covers,
+                clips,
+                lines,
+                stills_dir,
+                beats_by_clip,
+                segments=segs,
+                intent=movie,
+                hook=hook,
+            )
+            cam_fut = par.submit(cameras.name_views, clips, stills_dir)
+            covers, covers_reply = cov_fut.result()
+            cam_fut.result()
+        finally:
+            par.shutdown(wait=False, cancel_futures=True)
+        clock.lap("covers")
+    elif beats_by_clip:
         print("Choosing covers", flush=True)
         covers, covers_reply = choose_covers(
-            clips, lines, os.path.join(work, "stills"), beats_by_clip, segments=segs, intent=movie, hook=hook
+            clips, lines, stills_dir, beats_by_clip, segments=segs, intent=movie, hook=hook
         )
         clock.lap("covers")
+    elif has_cameras:
+        cameras.name_views(clips, stills_dir)
+        clock.lap("cameras")
     for line in unknown_warnings(unknown):
         print(line)
     # BOTCUT_FAKE keeps every id, so this prints nothing in the offline tests.
@@ -875,10 +930,6 @@ def run(
         doc["covers_reply"] = covers_reply
     if hook is not None:
         doc["hook"] = hook
-    if cameras.groups(clips):
-        cameras.name_views(clips, os.path.join(work, "stills"))
-        doc["clips"] = [_clip_row(i, clip) for i, clip in enumerate(clips)]
-        clock.lap("cameras")
     # The lines that carry the point, kept whatever the zoom is, so choosing Key lines later needs no new cut.
     close = close_ids(changes.get("close"), lines)
     if close:
@@ -1091,22 +1142,32 @@ def plan_cameras(doc: dict, clips: list[dict], segs: list[dict], out: str) -> No
 
 
 def _attach_stills(utts: list[dict], clips: list[dict], directory: str) -> None:
-    """One JPEG at the middle of each line. A missed frame does not stop the cut."""
+    """One JPEG at the middle of each line, batched per clip. A missed frame does not stop the cut."""
     print("Reading pictures", flush=True)
     os.makedirs(directory, exist_ok=True)
-
-    def grab(utt: dict) -> None:
-        clip = clips[int(utt["clip"])]
+    missing_by_clip: dict[int, list[tuple[float, str, dict]]] = {}
+    for utt in utts:
+        cidx = int(utt["clip"])
+        clip = clips[cidx]
         dur = float(clip.get("duration") or 0)
         mid = (float(utt["start"]) + float(utt["end"])) / 2
         if dur > 0:
             mid = min(max(0.0, mid), max(0.0, dur - 0.05))
         dest = os.path.join(directory, f"{int(utt['id'])}.jpg")
-        if cached_still(clip["path"], mid, dest):
+        if os.path.isfile(dest) and os.path.getsize(dest) > 0:
             utt["still"] = os.path.abspath(dest)
+        else:
+            missing_by_clip.setdefault(cidx, []).append((mid, dest, utt))
 
-    # Each still is one short ffmpeg seek, so several at once is the quick way through a long list.
-    _pool_map(grab, utts)
+    def _grab_clip(entry: tuple[int, list[tuple[float, str, dict]]]) -> None:
+        cidx, items = entry
+        path = str(clips[cidx].get("path") or "")
+        grab_stills_batch(path, [(mid, dest) for mid, dest, _utt in items])
+        for _mid, dest, utt in items:
+            if os.path.isfile(dest) and os.path.getsize(dest) > 0:
+                utt["still"] = os.path.abspath(dest)
+
+    _pool_map(_grab_clip, missing_by_clip.items())
 
 
 def _review(doc: dict, segs: list, zoom: str = "off") -> None:
@@ -1219,7 +1280,7 @@ def _write_cut(
 
 def render_saved(
     cuts: str,
-    scene_transition: str = "dip",
+    scene_transition: str | None = None,
     broll_sound: str = "mix",
     zoom: str = "off",
     resolution: str | None = None,
@@ -1268,12 +1329,19 @@ def render_saved(
     # A hand trim on Watch owns the segments. Rebuilding from lines would undo it.
     if lines and not doc.get("trimmed"):
         tighten_doc = doc.get("tighten") or {}
+        revise_doc = doc.get("revise") if isinstance(doc.get("revise"), dict) else {}
+        revise_pace = revise_doc.get("pace")
+        eff_max_pause = (
+            pace_max_pause(revise_pace)
+            if revise_pace in ("open", "measured", "tight", "frenzied")
+            else float(tighten_doc.get("max_pause", 1.4))
+        )
         segs = _segments_for_lines(
             lines,
             [float(clip["duration"]) for clip in clips],
             _load_silences(out, clips),
             bool(tighten_doc.get("snap", True)),
-            float(tighten_doc.get("max_pause", 1.4)),
+            eff_max_pause,
             beats=(doc.get("outline") or {}).get("beats") if isinstance(doc.get("outline"), dict) else None,
         )
         # The opening line plays first for as long as it is kept. Dropped, it opens nothing.
@@ -1308,6 +1376,11 @@ def render_saved(
     eff_pip = bool(doc.get("pip")) if pip is None else bool(pip)
     eff_music = music if music is not None else (doc.get("music") or None)
     eff_live_title = live_title if live_title is not None else (doc.get("live_title") or None)
+    if scene_transition is None:
+        rev_dip = (doc.get("revise") or {}).get("dip") if isinstance(doc.get("revise"), dict) else None
+        eff_transition = "off" if rev_dip is False else "dip"
+    else:
+        eff_transition = scene_transition
     if eff_res not in RESOLUTIONS:
         eff_res = "source"
     if eff_aspect not in ASPECTS:
@@ -1317,7 +1390,7 @@ def render_saved(
         doc,
         segs,
         clips,
-        scene_transition,
+        eff_transition,
         broll_sound,
         clock=clock,
         zoom=zoom,
@@ -1447,7 +1520,7 @@ def _level_clips(work: str, clips: list[dict]) -> None:
 
     def heard(numbered: tuple[int, dict]) -> None:
         index, clip = numbered
-        if is_card(clip["path"]) or is_broll(clip) or cameras.is_angle(clip) or not clip.get("audio", True):
+        if is_card(clip["path"]) or cameras.is_angle(clip) or not clip.get("audio", True):
             return
         cache = os.path.join(work, f"{index}-{Path(clip['path']).stem}.loudness.json")
         try:
@@ -1517,7 +1590,13 @@ def captions(
                 width, height = int(info["width"]), int(info["height"])
         kit = brand_kit.load_brand()
         lt = (kit["speaker_name"], kit["speaker_title"]) if lower_third and kit.get("speaker_name") else None
-        ass_text = to_ass(mapped, width=width, height=height, brand=kit, lower_third=lt)
+        card_offset = 0.0
+        for seg in doc.get("segments") or []:
+            if str(seg.get("reason") or "") == "card":
+                card_offset += max(0.0, float(seg.get("end") or 0) - float(seg.get("start") or 0))
+            else:
+                break
+        ass_text = to_ass(mapped, width=width, height=height, brand=kit, lower_third=lt, card_offset=card_offset)
         ass_path = os.path.join(out_dir, "rough_cut.ass")
         Path(ass_path).write_text(ass_text, encoding="utf-8")
         print(f"Wrote {os.path.abspath(ass_path)}")
@@ -1579,7 +1658,7 @@ def make_short(cuts_path: str) -> None:
     kept = kept_on_cut(utts, segments)
     if not kept:
         raise SystemExit("No kept speech to highlight")
-    choice = pick_highlight(kept)
+    choice = pick_highlight(kept, intent=str(doc.get("intent") or ""))
     start, end = highlight_span(segments, words, utts, int(choice["start_id"]), int(choice["end_id"]))
     length = end - start
     if length <= 0:
@@ -1599,6 +1678,8 @@ def make_short(cuts_path: str) -> None:
     if not window or not srt.strip():
         raise SystemExit("No words to caption")
     Path(os.path.join(out_dir, "short.srt")).write_text(srt)
+    ass_text = to_ass(window, width=1080, height=1920, brand=brand_kit.load_brand())
+    Path(os.path.join(out_dir, "short.ass")).write_text(ass_text, encoding="utf-8")
     src = os.path.join(out_dir, "rough_cut.mp4")
     if not os.path.isfile(src):
         raise SystemExit(f"No such file: {src}")
@@ -1611,6 +1692,7 @@ def make_short(cuts_path: str) -> None:
             length,
             int(info["width"]),
             int(info["height"]),
+            srt_name="short.ass",
             encoder=encoder,
             device=device,
             center=_short_center(doc, int(choice["start_id"])),

@@ -178,6 +178,7 @@ Rectangle {
         Crumb { visible: homeLink.visible }
         Step {
             objectName: "shotsStep"
+            enabled: !backend.busy || backend.job === ""
             word: qsTr("Shots")
             reached: true
             current: host && host.viewStep === "shots"
@@ -186,6 +187,7 @@ Rectangle {
         Crumb {}
         Step {
             objectName: "linesStep"
+            enabled: !backend.busy
             word: qsTr("Lines")
             reached: backend.selects.length > 0
             current: host && host.viewStep === "lines"
@@ -194,6 +196,7 @@ Rectangle {
         Crumb {}
         Step {
             objectName: "movieStep"
+            enabled: !backend.busy
             word: qsTr("Movie")
             reached: host && host.hasVideo
             current: host && host.viewStep === "movie"

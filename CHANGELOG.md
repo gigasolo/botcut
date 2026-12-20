@@ -2,6 +2,13 @@
 
 User-facing changes in this fork. Dates are the days the work landed on `master`.
 
+## 2026-12-20 · Sprint A & B · Animated studio framing, visual craft, and direct GPUI editing
+
+- **Animated zoom, Demo studio bezel, and live dissolves:** Replaced flat static crops with cubic ease-in/hold/ease-out animated zoom, added automatic HD/4K Demo studio matte framing with a subtle bezel and dedicated bottom caption band (zero toolbar collision), upgraded dissolves to blend live-motion outgoing tails instead of frozen JPEGs, and wired 250 ms L-cuts on safe multi-cam transitions.
+- **Face tracking, multi-cam color match, continuity proofread, and smart campaigns:** Added batched per-clip YuNet face tracking with temporal smoothing for moving speakers, automatic face-ROI Cam A/B color matching, a second-pass continuity proofread flagging dangling openings/repeated claims/micro-flashes, sharpest-frame campaign thumbnail selection, and semantic beat chapters with structured LinkedIn/X/YouTube copy.
+- **Direct GPUI studio manipulation:** Replaced all text `zenity --entry` dialogs (word spelling, product terms, preset naming) with inline GPUI modals, added audio waveform bars and hover time indicators to the micro-timeline, added `In`/`Out` ±0.2s micro-trim controls on moments, added interactive click-and-drag privacy mask drawing directly on the video canvas (`X` or **Draw mask**), moved default AI director selection into Settings, and added a Home screen listing recent projects and GigaStreamer background drafts (`~/Videos/BotCut/Drafts`).
+- **Full-GPU VA-API export decode & auto proxies:** Enabled VA-API hardware decoding (`-hwaccel vaapi`) on export with automatic fallback and quiet background VA-API 960 px seek proxy generation for HD/4K recordings on load.
+
 ## 2026-12-19 · In-process studio, Vision AI director, and broadcast craft
 
 - **Fast native performance:** `v2/bin/build` and `v2/bin/run` now build and launch the GPUI studio in release mode. Linked `botcut-engine` in-process so word cuts, corrections, line toggles, pins, undo/redo, and version switches complete without spawning a CLI subprocess or tearing down GStreamer when audio and video spans are unchanged.

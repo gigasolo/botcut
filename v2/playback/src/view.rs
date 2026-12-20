@@ -226,6 +226,17 @@ impl Studio {
                                     ))
                                     .child(btn(cx, "Replace", A::Prompt(Prompt::Replace(i))))
                                     .child(btn(cx, "Remove", A::Edit("cut", i)))
+                                    .child(
+                                        btn(
+                                            cx,
+                                            if self.mask_draw { "Cancel mask" } else { "Draw mask" },
+                                            A::MaskMode,
+                                        )
+                                        .when(self.mask_draw, |el| el.bg(rgb(ACTIVE))),
+                                    )
+                                    .when(story["screen"]["redact"] == true, |d| {
+                                        d.child(btn(cx, "Clear masks", A::ClearMasks(i)))
+                                    })
                                     .when(
                                         s["kind"] != "main",
                                         |d| {
@@ -238,6 +249,17 @@ impl Studio {
                                     )
                                 }),
                         );
+                        if idle {
+                            body = body.child(
+                                row()
+                                    .flex_wrap()
+                                    .child(label("Trim"))
+                                    .child(btn(cx, "In -0.2s", A::TrimEdge(i, true, -200)))
+                                    .child(btn(cx, "In +0.2s", A::TrimEdge(i, true, 200)))
+                                    .child(btn(cx, "Out -0.2s", A::TrimEdge(i, false, -200)))
+                                    .child(btn(cx, "Out +0.2s", A::TrimEdge(i, false, 200))),
+                            );
+                        }
                     }
                 }
             }
@@ -674,6 +696,26 @@ impl Studio {
                     )
                 }
                 body = body.child(routes);
+                let def_ranker = self.default_ranker().to_string();
+                let mut ai_routes = row().flex_wrap();
+                for (id, name) in [
+                    ("local", "Local"),
+                    ("auto", "Qwen4 Auto"),
+                    ("huey", "Huey"),
+                    ("duey", "Duey"),
+                    ("vision", "Vision AI"),
+                ] {
+                    ai_routes = ai_routes.child(
+                        btn(cx, name, A::DefaultRanker(id))
+                            .when(def_ranker == id, |d| d.bg(rgb(ACTIVE))),
+                    );
+                }
+                body = body
+                    .child(div().pt_2().child("Default AI director"))
+                    .child(label(
+                        "Set once here so briefs stay uncluttered. Vision AI reads keyframes.",
+                    ))
+                    .child(ai_routes);
                 if !p.is_null() && idle {
                     body = body
                         .child(div().pt_2().child("Editing preferences"))
@@ -798,6 +840,7 @@ impl Studio {
                     "←  →    Seek ±2s (Shift ±0.1s)",
                     ",  .    Step ±0.1s · H / L ±5s",
                     "P / Del    Pin or remove moment",
+                    "X    Draw privacy mask on video",
                     "V    Quick A/B toggle compare version",
                     "C    Captions · M    Mute",
                     "F    Studio / Focus / Clean",
@@ -1033,6 +1076,43 @@ impl Render for Studio {
         if let Some(c) = &self.confirm {
             return root.child(self.confirmation(c, cx));
         }
+        if let Some(kind) = self.inline_prompt {
+            let (title, hint) = match kind {
+                InlinePrompt::Correct(_, _) => (
+                    "Correct word spelling",
+                    "Updates the transcript & captions in-place. Press Enter to save.",
+                ),
+                InlinePrompt::Terms => (
+                    "Product spellings",
+                    "Space-separated names (e.g. BotCut GigaStreamer). Only capitalization changes.",
+                ),
+                InlinePrompt::Preset => (
+                    "Save editing preset",
+                    "Name this local style & export preset (up to 32 characters).",
+                ),
+            };
+            return root.child(
+                col().size_full().justify_center().items_center().child(
+                    col()
+                        .w(px(420.))
+                        .p_4()
+                        .gap_3()
+                        .rounded_md()
+                        .bg(rgb(CHROME))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .child(div().text_size(px(18.)).font_weight(FontWeight::BOLD).child(title))
+                        .child(label(hint))
+                        .child(self.field_view(6, w, cx))
+                        .child(
+                            row()
+                                .gap_2()
+                                .child(primary(cx, "Save", A::InlineSubmit))
+                                .child(btn(cx, "Cancel", A::InlineCancel)),
+                        ),
+                ),
+            );
+        }
         if self.mode != 2 {
             let mut h = bar()
                 .gap_2()
@@ -1093,8 +1173,10 @@ impl Render for Studio {
             let view = cx.entity().downgrade();
             picture = picture.on_children_prepainted(move |bounds, _, cx| {
                 if let Some(first) = bounds.first() {
-                    let size = first.size;
+                    let b = *first;
+                    let size = b.size;
                     let _ = view.update(cx, |v, cx| {
+                        v.video_bounds = b;
                         if v.viewport != size {
                             v.viewport = size;
                             cx.notify()
@@ -1251,17 +1333,140 @@ impl Render for Studio {
                     overlay = overlay.child(cap_box);
                 }
             }
+            if self.mask_draw {
+                let vb = self.video_bounds;
+                let norm_pt = move |pos: Point<Pixels>| -> [f32; 2] {
+                    let ox = f32::from(vb.origin.x) + (f32::from(vb.size.width) - h * aspect).max(0.) * 0.5;
+                    let oy = f32::from(vb.origin.y) + (f32::from(vb.size.height) - h).max(0.) * 0.5;
+                    [
+                        ((f32::from(pos.x) - ox) / (h * aspect).max(1.)).clamp(0., 1.),
+                        ((f32::from(pos.y) - oy) / h.max(1.)).clamp(0., 1.),
+                    ]
+                };
+                let mut mask_layer = div()
+                    .absolute()
+                    .inset_0()
+                    .cursor_crosshair()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                            let pt = norm_pt(e.position);
+                            s.mask_drag = Some((pt, pt));
+                            cx.notify()
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
+                        if let Some((start, _)) = s.mask_drag {
+                            s.mask_drag = Some((start, norm_pt(e.position)));
+                            cx.notify()
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |s, e: &MouseUpEvent, _, cx| {
+                            if let Some((a, _)) = s.mask_drag.take() {
+                                let b = norm_pt(e.position);
+                                let rect = [
+                                    (a[0].min(b[0]) * 10000.).round() as u32,
+                                    (a[1].min(b[1]) * 10000.).round() as u32,
+                                    (a[0].max(b[0]) * 10000.).round() as u32,
+                                    (a[1].max(b[1]) * 10000.).round() as u32,
+                                ];
+                                let r = s.add_canvas_mask(rect);
+                                s.report(r);
+                                cx.notify()
+                            }
+                        }),
+                    );
+                if let Some((a, b)) = self.mask_drag {
+                    let l = a[0].min(b[0]);
+                    let t = a[1].min(b[1]);
+                    let rw = (a[0] - b[0]).abs();
+                    let rh = (a[1] - b[1]).abs();
+                    mask_layer = mask_layer.child(
+                        div()
+                            .absolute()
+                            .left(relative(l))
+                            .top(relative(t))
+                            .w(relative(rw))
+                            .h(relative(rh))
+                            .bg(rgba(0x000000bb))
+                            .border_2()
+                            .border_color(rgb(0xff6b6b)),
+                    );
+                }
+                overlay = overlay.child(mask_layer);
+            }
             picture = picture.child(overlay);
         } else if !loaded && idle {
-            picture = picture.child(
-                col()
-                    .items_center()
-                    .gap_3()
-                    .child(primary(cx, "Open recording", A::Prompt(Prompt::Open)))
-                    .child(btn(cx, "Open project", A::Prompt(Prompt::Project)))
-                    .child(label("Drop recordings or a BotCut project here"))
-                    .child(btn(cx, self.route_label(), A::Panel(P::Settings))),
-            )
+            let recents: Vec<String> = list(&self.preferences["recents"])
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            let mut home = col()
+                .items_center()
+                .gap_4()
+                .max_w(px(640.))
+                .px_4()
+                .child(
+                    col()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).child("BotCut Studio"))
+                        .child(label("Drop recordings or a BotCut project anywhere"))
+                        .child(
+                            row()
+                                .gap_2()
+                                .child(primary(cx, "Open recording", A::Prompt(Prompt::Open)))
+                                .child(btn(cx, "Open project", A::Prompt(Prompt::Project)))
+                                .child(btn(cx, self.route_label(), A::Panel(P::Settings))),
+                        ),
+                );
+            if !recents.is_empty() || !self.draft_items.is_empty() {
+                let mut cols = row().items_start().gap_4().w_full();
+                if !recents.is_empty() {
+                    let mut rcol = col().flex_1().gap_1().p_3().rounded_md().bg(rgb(CHROME)).border_1().border_color(rgb(BORDER))
+                        .child(label("Recent projects"));
+                    for (i, path_str) in recents.iter().take(5).enumerate() {
+                        let name = Path::new(path_str)
+                            .file_stem()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string();
+                        rcol = rcol.child(btn(cx, clip(&name, 34), A::OpenRecent(i)));
+                    }
+                    cols = cols.child(rcol);
+                }
+                let mut dcol = col().flex_1().gap_1().p_3().rounded_md().bg(rgb(CHROME)).border_1().border_color(rgb(BORDER))
+                    .child(
+                        row()
+                            .child(label("Background drafts").flex_1())
+                            .child(btn(cx, "Refresh", A::RefreshDrafts)),
+                    );
+                if self.draft_items.is_empty() {
+                    dcol = dcol.child(label("No drafts in ~/Videos/BotCut/Drafts"));
+                } else {
+                    for (i, item) in self.draft_items.iter().take(5).enumerate() {
+                        if item.path.is_some() {
+                            dcol = dcol.child(btn(
+                                cx,
+                                format!("{} · {}", item.status, clip(&item.name, 26)),
+                                A::OpenDraft(i),
+                            ));
+                        } else {
+                            dcol = dcol.child(label(format!(
+                                "{} · {} ({})",
+                                item.status,
+                                item.name,
+                                clip(&item.detail, 28)
+                            )));
+                        }
+                    }
+                }
+                cols = cols.child(dcol);
+                home = home.child(cols);
+            }
+            picture = picture.child(home)
         } else {
             picture = picture.child(label(if self.failed {
                 "Preview unavailable"
@@ -1276,7 +1481,7 @@ impl Render for Studio {
             let mut track = div()
                 .relative()
                 .w_full()
-                .h(px(22.))
+                .h(px(28.))
                 .rounded_sm()
                 .overflow_hidden()
                 .bg(rgb(0x1f1f1b));
@@ -1297,30 +1502,62 @@ impl Render for Studio {
                 };
                 let left_frac = (start / len).clamp(0., 1.) as f32;
                 let width_frac = ((end - start) / len).clamp(0.004, 1.) as f32;
-                track = track.child(
+                let mut seg_box = div()
+                    .absolute()
+                    .top_0()
+                    .left(relative(left_frac))
+                    .w(relative(width_frac))
+                    .h_full()
+                    .bg(rgb(seg_bg))
+                    .border_r_1()
+                    .border_color(rgb(BASE))
+                    .overflow_hidden();
+                // Render subtle audio waveform bars inside each clip segment using clip.waveform
+                if let Some(clip_obj) = list(&self.p["clips"])
+                    .iter()
+                    .find(|c| c["id"] == s["audio_clip_id"])
+                {
+                    let wf = list(&clip_obj["waveform"]);
+                    let cdur = num(&clip_obj["duration"]).max(0.01);
+                    if !wf.is_empty() {
+                        let bars = ((width_frac * 64.0).round() as usize).clamp(4, 40);
+                        let ss = num(&s["source_start"]);
+                        let se = num(&s["source_end"]);
+                        let mut wf_row = div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_end()
+                            .gap_px()
+                            .px_0p5()
+                            .pb_0p5();
+                        for b in 0..bars {
+                            let t_src = ss + (se - ss) * (b as f64 + 0.5) / bars as f64;
+                            let wi = ((t_src / cdur) * wf.len() as f64) as usize;
+                            let amp = wf.get(wi).map(num).unwrap_or(0.0).clamp(0.08, 1.0) as f32;
+                            wf_row = wf_row.child(
+                                div()
+                                    .flex_1()
+                                    .h(relative(amp * 0.72))
+                                    .bg(rgba(if is_active { 0x86b3ef55 } else { 0xbcb9b133 })),
+                            );
+                        }
+                        seg_box = seg_box.child(wf_row);
+                    }
+                }
+                seg_box = seg_box.child(
                     div()
-                        .absolute()
-                        .top_0()
-                        .left(relative(left_frac))
-                        .w(relative(width_frac))
-                        .h_full()
-                        .bg(rgb(seg_bg))
-                        .border_r_1()
-                        .border_color(rgb(BASE))
+                        .relative()
                         .px_1()
-                        .flex()
-                        .items_center()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(rgb(if is_active { TEXT } else { MUTED }))
-                                .truncate()
-                                .child(format!("{} · {:.1}s", idx + 1, end - start)),
-                        ),
+                        .pt_0p5()
+                        .text_size(px(10.))
+                        .text_color(rgb(if is_active { TEXT } else { MUTED }))
+                        .truncate()
+                        .child(format!("{} · {:.1}s", idx + 1, end - start)),
                 );
+                track = track.child(seg_box);
             }
-            // Played progress tint + crisp playhead needle
+            // Played progress tint + crisp playhead needle + hover time indicator
             track = track
                 .child(
                     div()
@@ -1331,6 +1568,17 @@ impl Render for Studio {
                         .w(relative((self.time / len).clamp(0., 1.) as f32))
                         .bg(rgba(0x7393ff26)),
                 )
+                .when_some(self.hover_time, |d, ht| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(relative((ht / len).clamp(0., 1.) as f32))
+                            .w(px(1.))
+                            .h_full()
+                            .bg(rgba(0xffffff66)),
+                    )
+                })
                 .child(
                     div()
                         .absolute()
@@ -1361,6 +1609,10 @@ impl Render for Studio {
                         });
                     }
                 })
+                .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
+                    s.hover_time = Some(position(e.position.x));
+                    cx.notify()
+                }))
                 .child(track)
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1407,7 +1659,14 @@ impl Render for Studio {
                 .child(
                     btn(cx, if self.playing { "Pause" } else { "Play" }, A::Play).bg(rgb(BORDER)),
                 )
-                .child(label(format!("{} / {}", clock(self.time), clock(len))))
+                .child(label(format!(
+                    "{} / {}{}",
+                    clock(self.time),
+                    clock(len),
+                    self.hover_time
+                        .map(|t| format!("  ·  {}", clock(t)))
+                        .unwrap_or_default()
+                )))
                 .child(btn(cx, if self.muted { "Unmute" } else { "Mute" }, A::Mute))
                 .child(btn(cx, "CC", A::Caption).when(self.caption, |d| d.bg(rgb(ACTIVE))))
                 .child(btn(

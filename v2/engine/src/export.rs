@@ -682,6 +682,52 @@ fn render_video_segment(
     let tmp_seg = job.out_seg.with_extension("tmp.mp4");
 
     if use_vaapi && !vaapi_device.is_empty() {
+        // Attempt full-GPU VA-API hardware decode + CPU filter + VA-API encode first for 2-4x faster 4K exports,
+        // automatically falling back to CPU decode + VA-API encode, then software libx264.
+        let hwdec_vf = format!("hwdownload,format=nv12,{base_vf},format=nv12,hwupload");
+        let hw_res = encode(
+            Command::new("ffmpeg")
+                .current_dir(job.out_seg.parent().unwrap())
+                .args([
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-hwaccel",
+                    "vaapi",
+                    "-hwaccel_device",
+                    vaapi_device,
+                    "-hwaccel_output_format",
+                    "vaapi",
+                    "-ss",
+                    &format!("{:.3}", job.video_start.max(0.0)),
+                    "-t",
+                    &format!("{:.3}", job.dur.max(0.05)),
+                    "-i",
+                ])
+                .arg(&job.src_path)
+                .args([
+                    "-map",
+                    "0:V:0",
+                    "-an",
+                    "-vf",
+                    &hwdec_vf,
+                    "-c:v",
+                    "h264_vaapi",
+                    "-qp",
+                    "20",
+                    "-movflags",
+                    "+faststart",
+                ])
+                .arg(&tmp_seg),
+            progress,
+        );
+        if let Ok(o) = hw_res {
+            if o.status.success() {
+                fs::rename(&tmp_seg, &job.out_seg).map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+        }
         let vaapi_vf = format!("{},format=nv12,hwupload", base_vf);
         let res = encode(
             Command::new("ffmpeg")

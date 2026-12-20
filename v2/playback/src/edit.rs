@@ -242,6 +242,27 @@ impl Studio {
         }
         self.p = p;
         self.refresh_thumbs();
+        self.record_recent(&self.file.clone());
+        // Quietly build VA-API 960px seek proxies in the background for HD/4K clips when uncached
+        if let Some(cache_dir) = self.p["preview_audio"]
+            .as_str()
+            .and_then(|s| Path::new(s).parent())
+            .map(Path::to_path_buf)
+        {
+            for c in list(&self.p["clips"]) {
+                if num(&c["width"]) >= 1920. {
+                    let id_key = c["id"].to_string();
+                    if let Some(fp) = self.p["story"]["sources"][&id_key].as_str() {
+                        botcut_engine::spawn_auto_proxy(
+                            PathBuf::from(txt(&c["path"])),
+                            num(&c["duration"]),
+                            fp.to_string(),
+                            cache_dir.clone(),
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
     pub(super) fn finish_fast_edit(
@@ -473,24 +494,152 @@ impl Studio {
         pin(&mut p, &id, true);
         self.save(p, "Updating transcript")
     }
+    fn trim_edge(&mut self, shot_idx: usize, is_start: bool, delta_ms: i32) -> Result<()> {
+        let mut p = snapshot(&self.p);
+        let seg = self
+            .p["timeline"]
+            .get(shot_idx)
+            .context("Select an existing moment")?;
+        let line_ids = list(&seg["line_ids"]);
+        let target_id = if is_start {
+            line_ids.first()
+        } else {
+            line_ids.last()
+        }
+        .context("Missing line")?;
+        let delta = delta_ms as f64 / 1000.0;
+        let clip_id = seg["source_clip_id"].as_u64().unwrap_or(0);
+        let clip_dur = list(&p["clips"])
+            .iter()
+            .find(|c| c["id"].as_u64() == Some(clip_id))
+            .map(|c| num(&c["duration"]))
+            .unwrap_or(9999.0);
+        let l = p["lines"]
+            .as_array_mut()
+            .context("Missing lines")?
+            .iter_mut()
+            .find(|l| &l["id"] == target_id)
+            .context("Missing target line")?;
+        let start = num(&l["start"]);
+        let end = num(&l["end"]);
+        if is_start {
+            let next_start = (start + delta).clamp(0.0, (end - 0.25).max(0.0));
+            l["start"] = json!(next_start);
+            if let Some(words) = l["words"].as_array_mut() {
+                if let Some(w) = words.iter_mut().find(|w| w["cut"] != true) {
+                    w["start"] = json!(next_start.min(num(&w["end"]) - 0.05));
+                }
+            }
+        } else {
+            let next_end = (end + delta).clamp(start + 0.25, clip_dur);
+            l["end"] = json!(next_end);
+            if let Some(words) = l["words"].as_array_mut() {
+                if let Some(w) = words.iter_mut().rev().find(|w| w["cut"] != true) {
+                    w["end"] = json!(next_end.max(num(&w["start"]) + 0.05));
+                }
+            }
+        }
+        pin(&mut p, target_id, true);
+        self.save(p, "Trimming shot handle")
+    }
+    pub(super) fn add_canvas_mask(&mut self, rect: [u32; 4]) -> Result<()> {
+        ensure!(rect[0] < rect[2] && rect[1] < rect[3], "Draw a larger mask box");
+        let mut p = snapshot(&self.p);
+        let shot_idx = self
+            .selected
+            .or_else(|| {
+                list(&p["timeline"]).iter().position(|s| {
+                    self.time >= num(&s["timeline_start"]) && self.time < num(&s["timeline_end"])
+                })
+            })
+            .unwrap_or(0);
+        let seg = p["timeline"]
+            .get(shot_idx)
+            .context("No active shot to mask")?
+            .clone();
+        let shot_id = seg["id"].to_string();
+        let clip_key = seg["video_clip_id"].to_string();
+        let source = txt(&p["story"]["sources"][&clip_key]).to_string();
+        let start_ms = (num(&seg["video_start"]) * 1000.0).round() as i64;
+        let end_ms = (num(&seg["video_end"]) * 1000.0).round() as i64;
+        let samples = (((end_ms - start_ms).max(1) as f64) / 2000.0)
+            .ceil()
+            .clamp(1.0, 30.0) as usize;
+        p["story"]["screen"]["redact"] = json!(true);
+        p["story"]["screen"]["frame"] = json!(false);
+        // Ensure every shot has a valid scan entry so screen::verify succeeds immediately
+        for s in list(&self.p["timeline"]) {
+            let sid = s["id"].to_string();
+            let ck = s["video_clip_id"].to_string();
+            let src = txt(&p["story"]["sources"][&ck]).to_string();
+            let sm = (num(&s["video_start"]) * 1000.0).round() as i64;
+            let em = (num(&s["video_end"]) * 1000.0).round() as i64;
+            let smp = (((em - sm).max(1) as f64) / 2000.0).ceil().clamp(1.0, 30.0) as usize;
+            if !p["story"]["screen"]["scans"][&sid].is_object() {
+                p["story"]["screen"]["scans"][&sid] = json!({
+                    "source": src,
+                    "start": sm,
+                    "end": em,
+                    "samples": smp,
+                    "boxes": []
+                });
+            }
+        }
+        let entry = &mut p["story"]["screen"]["scans"][&shot_id];
+        entry["source"] = json!(source);
+        entry["start"] = json!(start_ms);
+        entry["end"] = json!(end_ms);
+        entry["samples"] = json!(samples);
+        let mut boxes = list(&entry["boxes"]).to_vec();
+        boxes.push(json!(rect));
+        entry["boxes"] = json!(boxes);
+        self.mask_draw = false;
+        self.mask_drag = None;
+        self.save(p, "Adding privacy mask")
+    }
+    fn clear_shot_masks(&mut self, shot_idx: usize) -> Result<()> {
+        let mut p = snapshot(&self.p);
+        let shot_id = p["timeline"]
+            .get(shot_idx)
+            .context("Select a moment")?["id"]
+            .to_string();
+        if let Some(scan) = p["story"]["screen"]["scans"].get_mut(&shot_id) {
+            scan["boxes"] = json!([]);
+        }
+        let any_left = p["story"]["screen"]["scans"]
+            .as_object()
+            .is_some_and(|m| m.values().any(|v| !list(&v["boxes"]).is_empty()));
+        if !any_left {
+            p["story"]["screen"]["redact"] = json!(false);
+        }
+        self.save(p, "Clearing masks")
+    }
     fn prompt(&mut self, kind: Prompt) {
-        let mut cmd = Command::new("zenity");
+        // Use clean native inline GPUI inputs for all text prompts (zero zenity popups for text!)
         match kind {
             Prompt::Terms => {
-                cmd.args([
-                    "--entry",
-                    "--title=Product spellings",
-                    "--text=Separate product names with spaces. Only capitalization changes.",
-                    &format!("--entry-text={}", txt(&self.draft["terms"])),
-                ]);
+                self.fields[6] = input::Field::new(txt(&self.draft["terms"]));
+                self.inline_prompt = Some(InlinePrompt::Terms);
+                self.field = Some(6);
+                return;
             }
             Prompt::Preset => {
-                cmd.args([
-                    "--entry",
-                    "--title=Save current cut settings",
-                    "--text=Name this local editing and export preset",
-                ]);
+                self.fields[6] = input::Field::new("");
+                self.inline_prompt = Some(InlinePrompt::Preset);
+                self.field = Some(6);
+                return;
             }
+            Prompt::Correct(i, j) => {
+                self.fields[6] = input::Field::new(txt(&self.p["lines"][i]["words"][j]["text"]));
+                self.inline_prompt = Some(InlinePrompt::Correct(i, j));
+                self.field = Some(6);
+                return;
+            }
+            _ => {}
+        }
+        let mut cmd = Command::new("zenity");
+        match kind {
+            Prompt::Terms | Prompt::Preset | Prompt::Correct(_, _) => unreachable!(),
             Prompt::Open => {
                 cmd.args([
                     "--file-selection",
@@ -523,17 +672,6 @@ impl Studio {
             }
             Prompt::Replace(_) => {
                 cmd.args(["--file-selection", "--title=Choose replacement video"]);
-            }
-            Prompt::Correct(i, j) => {
-                cmd.args([
-                    "--entry",
-                    "--title=Correct transcript",
-                    "--text=Replace word",
-                    &format!(
-                        "--entry-text={}",
-                        txt(&self.p["lines"][i]["words"][j]["text"])
-                    ),
-                ]);
             }
         }
         let (tx, rx) = mpsc::channel();
@@ -780,6 +918,54 @@ impl Studio {
                 }
             }
             A::Prompt(k) => self.prompt(k),
+            A::InlineCancel => {
+                self.inline_prompt = None;
+                self.field = None;
+            }
+            A::InlineSubmit => {
+                let text = self.fields[6].text.clone();
+                if let Some(kind) = self.inline_prompt.take() {
+                    self.field = None;
+                    let prompt = match kind {
+                        InlinePrompt::Correct(i, j) => Prompt::Correct(i, j),
+                        InlinePrompt::Terms => Prompt::Terms,
+                        InlinePrompt::Preset => Prompt::Preset,
+                    };
+                    return self.answer(prompt, text);
+                }
+            }
+            A::TrimEdge(i, is_start, delta_ms) => return self.trim_edge(i, is_start, delta_ms),
+            A::MaskMode => {
+                if !self.p.is_null() {
+                    self.mask_draw = !self.mask_draw;
+                    self.mask_drag = None;
+                    self.message = if self.mask_draw {
+                        "Mask mode · Drag across the video to redact private info (Esc/X to exit)"
+                            .into()
+                    } else {
+                        "Mask mode off".into()
+                    };
+                }
+            }
+            A::ClearMasks(i) => return self.clear_shot_masks(i),
+            A::DefaultRanker(r) => return self.set_default_ranker(r),
+            A::OpenRecent(i) => {
+                if let Some(p) = list(&self.preferences["recents"])
+                    .get(i)
+                    .and_then(|v| v.as_str())
+                    .map(PathBuf::from)
+                {
+                    return self.open(vec![p]);
+                }
+            }
+            A::OpenDraft(i) => {
+                if let Some(p) = self.draft_items.get(i).and_then(|d| d.path.clone()) {
+                    return self.open(vec![p]);
+                }
+            }
+            A::RefreshDrafts => {
+                self.draft_items = preferences::scan_drafts();
+            }
             A::Select("transition", choice) => {
                 for key in ["fade", "black", "dissolve"] {
                     self.draft[key] = json!(if choice == key { "on" } else { "off" })

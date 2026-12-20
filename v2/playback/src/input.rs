@@ -310,7 +310,15 @@ mod tests {
     }
 }
 
-pub const KEYS: [&str; 6] = ["brief", "limit", "reference", "ask", "headline", "brand_name"];
+pub const KEYS: [&str; 7] = [
+    "brief",
+    "limit",
+    "reference",
+    "ask",
+    "headline",
+    "brand_name",
+    "inline",
+];
 
 fn word_prev(s: &str, cursor: usize) -> usize {
     let before = &s[..cursor.min(s.len())];
@@ -349,10 +357,14 @@ impl Studio {
             Field::multiline(txt(&self.draft["ask"])),
             Field::new(txt(&self.draft["headline"])),
             Field::new(txt(&self.draft["brand_name"])),
+            Field::new(""),
         ];
         self.field = None;
     }
     fn active(&mut self) -> Option<&mut Field> {
+        if self.inline_prompt.is_some() {
+            return self.fields.get_mut(6);
+        }
         if !matches!(self.panel, Panel::Brief | Panel::Moments)
             || self.busy()
             || self.confirm.is_some()
@@ -363,6 +375,9 @@ impl Studio {
     }
     fn sync_field(&mut self) {
         if let Some(n) = self.field {
+            if n >= 6 {
+                return;
+            }
             let text = self.fields[n].text.clone();
             self.draft[KEYS[n]] = if n == 1 {
                 text.trim()
@@ -375,6 +390,21 @@ impl Studio {
         }
     }
     pub fn input_key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.inline_prompt.is_some() {
+            self.field = Some(6);
+            if e.keystroke.key == "escape" {
+                cx.stop_propagation();
+                self.act(Intent::InlineCancel, cx);
+                return true;
+            }
+            if e.keystroke.key == "enter" {
+                cx.stop_propagation();
+                self.act(Intent::InlineSubmit, cx);
+                return true;
+            }
+            self.fields[6].key(e, cx);
+            return true;
+        }
         if e.keystroke.key == "tab" {
             if e.keystroke.modifiers.shift {
                 w.focus_prev(cx)
@@ -434,6 +464,7 @@ impl Studio {
             3 => "Ask BotCut… e.g. Remove fillers, Cut pricing, Start earlier",
             4 => "Top bar headline (optional)…",
             5 => "Brand name (optional)…",
+            6 => "Type value and press Enter…",
             _ => "",
         };
         let f = &self.fields[n];

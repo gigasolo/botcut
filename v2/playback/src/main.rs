@@ -63,6 +63,12 @@ enum Prompt {
     Project,
     Correct(usize, usize),
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum InlinePrompt {
+    Correct(usize, usize),
+    Terms,
+    Preset,
+}
 #[derive(Clone, Copy, Debug)]
 enum Intent {
     Close,
@@ -92,6 +98,15 @@ enum Intent {
     Optimize,
     Show(bool),
     Prompt(Prompt),
+    InlineSubmit,
+    InlineCancel,
+    TrimEdge(usize, bool, i32),
+    MaskMode,
+    ClearMasks(usize),
+    DefaultRanker(&'static str),
+    OpenRecent(usize),
+    OpenDraft(usize),
+    RefreshDrafts,
     Moment(usize),
     Line(usize),
     LoopOff,
@@ -113,10 +128,16 @@ struct Studio {
     rev: String,
     draft: Value,
     drafts: std::collections::HashMap<u64, Value>,
-    fields: [input::Field; 6],
+    fields: [input::Field; 7],
     field: Option<usize>,
     inputs: Vec<FocusHandle>,
+    inline_prompt: Option<InlinePrompt>,
     scrub_bounds: Bounds<Pixels>,
+    video_bounds: Bounds<Pixels>,
+    hover_time: Option<f64>,
+    mask_draw: bool,
+    mask_drag: Option<([f32; 2], [f32; 2])>,
+    draft_items: Vec<preferences::DraftEntry>,
     custom: bool,
     advanced: bool,
     finishing: bool,
@@ -181,7 +202,13 @@ impl Studio {
             fields: Default::default(),
             field: None,
             inputs: vec![],
+            inline_prompt: None,
             scrub_bounds: Bounds::default(),
+            video_bounds: Bounds::default(),
+            hover_time: None,
+            mask_draw: false,
+            mask_drag: None,
+            draft_items: preferences::scan_drafts(),
             custom: false,
             advanced: false,
             finishing: false,
@@ -388,6 +415,7 @@ impl Studio {
             (_, _, "f") => Focus,
             (_, _, "j") => Guides,
             (_, _, "c") => Caption,
+            (_, _, "x") => MaskMode,
             (_, _, "v") => {
                 if let Some(id) = self.compare {
                     Switch(id)
@@ -464,7 +492,7 @@ fn main() -> Result<()> {
                         let focus = cx.focus_handle();
                         window.focus(&focus, cx);
                         let mut v = Studio::new(Some(focus), smoke);
-                        v.inputs = (0..6).map(|_| cx.focus_handle().tab_stop(true)).collect();
+                        v.inputs = (0..7).map(|_| cx.focus_handle().tab_stop(true)).collect();
                         if !args.is_empty() {
                             let r = v.open(args.into_iter().map(PathBuf::from).collect());
                             v.report(r)

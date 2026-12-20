@@ -21,6 +21,49 @@ pub fn transform(masks: &[[u32; 4]], zoom: f64, x: f64, y: f64) -> Vec<String> {
     }
     filters
 }
+
+/// Smooth cubic ease-in / hold / ease-out animated zoom into `(x, y)` for studio feel.
+/// Falls back to static `transform()` for short clips (<1.8s), masked clips, or non-zoomed shots.
+pub fn transform_animated(
+    masks: &[[u32; 4]],
+    zoom: f64,
+    x: f64,
+    y: f64,
+    dur: f64,
+    out_w: u32,
+    out_h: u32,
+    animate: bool,
+) -> Vec<String> {
+    if !animate || zoom <= 1.001 || dur < 1.8 || !masks.is_empty() {
+        return transform(masks, zoom, x, y);
+    }
+    let fx = x.clamp(0.15, 0.85);
+    let fy = y.clamp(0.15, 0.70);
+    let delta = (zoom - 1.0).clamp(0.02, 0.55);
+    let ease = 0.42f64.min(dur * 0.25);
+    // Smoothstep ease-in over first `ease` s, hold steady, smoothstep ease-out over last `ease` s.
+    let z_expr = format!(
+        "(1+{delta:.4}*(min(1\\,t/{ease:.3})*min(1\\,t/{ease:.3})*(3-2*min(1\\,t/{ease:.3})))*(min(1\\,({dur:.3}-t)/{ease:.3})*min(1\\,({dur:.3}-t)/{ease:.3})*(3-2*min(1\\,({dur:.3}-t)/{ease:.3}))))"
+    );
+    vec![
+        format!(
+            "scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+        ),
+        format!(
+            "scale=w='trunc({out_w}*{z_expr}/2)*2':h='trunc({out_h}*{z_expr}/2)*2':eval=frame:flags=bicubic"
+        ),
+        format!(
+            "crop=w={out_w}:h={out_h}:x='(iw-{out_w})*{fx:.4}':y='(ih-{out_h})*{fy:.4}'"
+        ),
+    ]
+}
+
+pub fn live_clip_name(still_name: &str) -> String {
+    still_name
+        .strip_suffix(".jpg")
+        .map(|s| format!("{s}-live.mp4"))
+        .unwrap_or_else(|| format!("{still_name}.mp4"))
+}
 pub fn name(p: &Project, i: usize) -> Result<Option<String>, String> {
     if !p.story.screen.dissolve || i == 0 {
         return Ok(None);
@@ -108,6 +151,65 @@ pub fn prepare(p: &mut Project, cache: &Path) -> Result<(), String> {
                 return Err("Cannot prepare dissolve. Choose clean cuts.".into());
             }
             crate::storage::publish(&path, &result.stdout, false)?;
+        }
+        // Also prepare a tiny 150ms live-motion outgoing tail (strictly within the reviewed
+        // outgoing range!) so exported dissolves blend live outgoing motion instead of a freeze.
+        let live_path = cache.join(live_clip_name(&name));
+        if !live_path.is_file() {
+            let clip = p
+                .clip_by_id(prev.video_clip_id)
+                .ok_or("Missing outgoing source")?;
+            let masks = if p.story.screen.redact {
+                p.story
+                    .screen
+                    .scans
+                    .get(&prev.id)
+                    .ok_or("Missing outgoing masks")?
+                    .boxes
+                    .as_slice()
+            } else {
+                &[]
+            };
+            let d = (transitions::DISSOLVE_MS as f64 / 1000.0).min(prev.video_end - prev.video_start);
+            let start = (prev.video_end - d).max(prev.video_start);
+            let mut live_filters = transform(masks, prev.zoom, prev.eye_x, prev.eye_y);
+            live_filters.push("scale='min(1920,iw)':-2".into());
+            let tmp = tempfile::Builder::new()
+                .suffix(".mp4")
+                .tempfile_in(cache)
+                .map_err(|e| e.to_string())?;
+            let ok = Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-ss",
+                    &format!("{start:.6}"),
+                    "-t",
+                    &format!("{d:.6}"),
+                    "-i",
+                    &clip.path,
+                    "-map",
+                    "0:V:0",
+                    "-an",
+                    "-vf",
+                    &live_filters.join(","),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "17",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(tmp.path())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                let _ = tmp.persist_noclobber(&live_path);
+            }
         }
         p.story.screen.holds.insert(p.timeline[i].id, name);
     }

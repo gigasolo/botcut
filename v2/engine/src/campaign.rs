@@ -15,7 +15,9 @@ fn copy(p: &Project) -> (String, String) {
             .collect::<String>()
     };
     let cues = &p.story.cues;
-    let title = if cues.is_empty() {
+    let title = if !p.story.headline.trim().is_empty() {
+        clean(&p.story.headline, 64)
+    } else if cues.is_empty() {
         format!(
             "V{} · {:.1} seconds",
             p.cut_id,
@@ -29,32 +31,62 @@ fn copy(p: &Project) -> (String, String) {
                 .map(|c| c.text.as_str())
                 .collect::<Vec<_>>()
                 .join(" "),
-            55,
+            58,
         )
     };
-    let excerpt = clean(
+    let full_speech = clean(
         &cues
             .iter()
-            .take(12)
             .map(|c| c.text.as_str())
             .collect::<Vec<_>>()
             .join(" "),
-        480,
+        900,
     );
     let mut text = format!("Suggested title\n{title}\n");
-    if excerpt.is_empty() {
+    if full_speech.is_empty() {
         text.push_str("\nNo timed speech. Write a description after watching the clip.\n")
     } else {
-        let opener = clean(&cues[0].text, 100);
-        let rest = excerpt.strip_prefix(&opener).unwrap_or(&excerpt).trim();
+        // Group spoken sentences for cleaner, human-readable social copy instead of blind slices
+        let sentences: Vec<String> = full_speech
+            .split_inclusive(['.', '!', '?'])
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.chars().count() >= 8)
+            .collect();
+        let hook = sentences
+            .first()
+            .cloned()
+            .unwrap_or_else(|| clean(&cues[0].text, 110));
+        let body = if sentences.len() > 1 {
+            sentences[1..].iter().take(4).cloned().collect::<Vec<_>>().join(" ")
+        } else {
+            full_speech
+                .strip_prefix(&hook)
+                .unwrap_or(&full_speech)
+                .trim()
+                .to_string()
+        };
+        let x_post = if !p.story.headline.trim().is_empty() {
+            clean(&format!("{} — {}", p.story.headline.trim(), hook), 240)
+        } else {
+            clean(&hook, 240)
+        };
         let length = p.timeline.last().unwrap().timeline_end.ceil() as usize;
-        text+=&format!("\nLinkedIn draft\n{opener}\n\n{rest}\n\nX draft\n{}\n\nYouTube description\nIn {length} seconds: {excerpt}\n\nChapters\n",clean(&excerpt,135));
-        let mut next = 0.;
-        for c in cues {
-            if c.start >= next {
-                let t = if next == 0. { 0 } else { c.start as usize };
-                text += &format!("{:02}:{:02} {}\n", t / 60, t % 60, clean(&c.text, 64));
-                next = c.start + 10.;
+        text += &format!(
+            "\nLinkedIn draft\n{hook}\n\n{body}\n\nX draft\n{x_post}\n\nYouTube description\nIn {length}s: {title}\n\n{full_speech}\n\nChapters\n"
+        );
+        // Semantic chapters aligned to real timeline shot/beat boundaries (minimum 4s spacing)
+        let mut last_chapter = -10.0f64;
+        for (i, seg) in p.timeline.iter().enumerate() {
+            let t = if i == 0 { 0.0 } else { seg.timeline_start };
+            if i == 0 || t - last_chapter >= 4.0 {
+                let label = if !seg.label.trim().is_empty() {
+                    clean(&seg.label, 56)
+                } else {
+                    format!("Part {}", i + 1)
+                };
+                let sec = t.floor() as usize;
+                text += &format!("{:02}:{:02} {label}\n", sec / 60, sec % 60);
+                last_chapter = t;
             }
         }
     }
@@ -62,6 +94,20 @@ fn copy(p: &Project) -> (String, String) {
 }
 fn images(dir: &Path, name: &str, seconds: f64, accent: &str) -> Result<(), String> {
     let thumb = format!("{name}-thumbnail.jpg");
+    let mp4 = dir.join(format!("{name}.mp4"));
+    // Sample up to 5 points across the clip and pick the sharpest frame (avoiding mid-motion blur)
+    let mut best_ts = (seconds * 0.35).min(1.5).max(0.1);
+    let mut best_sharp = -1.0f64;
+    if seconds >= 1.2 {
+        for frac in [0.15, 0.32, 0.50, 0.68, 0.82] {
+            let ts = (seconds * frac).clamp(0.1, (seconds - 0.1).max(0.1));
+            let s = crate::media::measure_frame_sharpness(&mp4, ts);
+            if s > best_sharp {
+                best_sharp = s;
+                best_ts = ts;
+            }
+        }
+    }
     let run = |args: &[&str]| -> Result<(), String> {
         let status = Command::new("ffmpeg")
             .current_dir(dir)
@@ -76,7 +122,7 @@ fn images(dir: &Path, name: &str, seconds: f64, accent: &str) -> Result<(), Stri
     };
     run(&[
         "-ss",
-        &format!("{:.3}", (seconds * 0.5).min(1.)),
+        &format!("{best_ts:.3}"),
         "-i",
         &format!("{name}.mp4"),
         "-frames:v",

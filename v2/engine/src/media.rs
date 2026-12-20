@@ -236,7 +236,7 @@ pub fn grayscale_sharpness(gray: &[u8], w: usize, h: usize) -> f64 {
     (sum_sq / count as f64 - mean * mean).max(0.0).sqrt()
 }
 
-fn measure_frame_sharpness(src: &Path, ts: f64) -> f64 {
+pub fn measure_frame_sharpness(src: &Path, ts: f64) -> f64 {
     let w = 160usize;
     let h = 90usize;
     let out = Command::new("ffmpeg")
@@ -514,4 +514,89 @@ print(f"{ex:.4f} {ey:.4f}")
         }
     }
     fallback
+}
+
+/// Batched per-clip face tracking: samples up to `max_samples` timestamps in ONE Python/YuNet
+/// process (avoiding repeated cold starts), returning temporally smoothed `[t, eye_x, eye_y]`
+/// samples so vertical 9:16 exports and punch-ins follow a moving speaker smoothly.
+pub fn detect_eye_track(src: &Path, duration: f64, max_samples: usize) -> Vec<[f64; 3]> {
+    let model = match find_yunet_model() {
+        Some(m) => m,
+        None => return vec![],
+    };
+    if duration < 1.5 {
+        return vec![];
+    }
+    let count = ((duration / 4.0).ceil() as usize).clamp(2, max_samples.max(2));
+    let py = find_python_for_cv2();
+    let script = r#"
+import sys, cv2
+cap = cv2.VideoCapture(sys.argv[1])
+if not cap.isOpened():
+    sys.exit(0)
+det = None
+for raw_t in sys.argv[3:]:
+    t = float(raw_t)
+    cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+    ok, frame = cap.read()
+    if not ok or frame is None:
+        continue
+    h, w = frame.shape[:2]
+    scale = min(1.0, 640.0 / max(w, 1))
+    if scale < 1.0:
+        frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
+        h, w = frame.shape[:2]
+    if det is None:
+        det = cv2.FaceDetectorYN.create(sys.argv[2], "", (w, h), 0.6, 0.3, 10)
+    else:
+        det.setInputSize((w, h))
+    _, faces = det.detect(frame)
+    if faces is not None and len(faces) > 0:
+        best = max(faces, key=lambda f: float(f[2] * f[3]) * float(f[14]))
+        ex = 0.5 * (float(best[4]) + float(best[6])) / float(w)
+        ey = 0.5 * (float(best[5]) + float(best[7])) / float(h)
+        print(f"{t:.3f} {ex:.4f} {ey:.4f}")
+cap.release()
+"#;
+    let mut cmd = Command::new(&py);
+    cmd.args(["-c", script]).arg(src).arg(&model);
+    for i in 0..count {
+        let t = (i as f64 + 0.5) * duration / count as f64;
+        cmd.arg(format!("{t:.3}"));
+    }
+    let Ok(out) = cmd.output() else {
+        return vec![];
+    };
+    if !out.status.success() {
+        return vec![];
+    }
+    let mut raw: Vec<[f64; 3]> = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let p: Vec<&str> = line.split_whitespace().collect();
+        if p.len() >= 3 {
+            if let (Ok(t), Ok(x), Ok(y)) = (
+                p[0].parse::<f64>(),
+                p[1].parse::<f64>(),
+                p[2].parse::<f64>(),
+            ) {
+                if t.is_finite() && x.is_finite() && y.is_finite() {
+                    raw.push([t, x.clamp(0.18, 0.82), y.clamp(0.15, 0.65)]);
+                }
+            }
+        }
+    }
+    // Exponential smoothing with 2.5% deadzone so framing never jitters on micro head movements
+    let mut smoothed: Vec<[f64; 3]> = Vec::with_capacity(raw.len());
+    for pt in raw {
+        if let Some(&prev) = smoothed.last() {
+            let dx = pt[1] - prev[1];
+            let dy = pt[2] - prev[2];
+            let nx = if dx.abs() < 0.025 { prev[1] } else { prev[1] + 0.45 * dx };
+            let ny = if dy.abs() < 0.025 { prev[2] } else { prev[2] + 0.45 * dy };
+            smoothed.push([pt[0], nx, ny]);
+        } else {
+            smoothed.push(pt);
+        }
+    }
+    smoothed
 }

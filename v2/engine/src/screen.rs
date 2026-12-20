@@ -15,6 +15,7 @@ use std::{
 #[serde(default)]
 pub struct Screen {
     pub frame: bool,
+    pub studio: bool,
     pub redact: bool,
     pub waits: bool,
     pub fade: bool,

@@ -1176,9 +1176,22 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
     for (s_idx, sp) in spans.into_iter().enumerate() {
         let dur = sp.end - sp.start;
         let main_clip = project.clip_by_id(sp.clip_id);
-        let (eye_x, eye_y) = main_clip
-            .map(|c| (c.eye_x, c.eye_y))
-            .unwrap_or((0.50, 0.34));
+        let mid_t = (sp.start + sp.end) * 0.5;
+        let tracked_eye = project
+            .story
+            .eye_tracks
+            .get(&sp.clip_id)
+            .and_then(|track| {
+                track
+                    .iter()
+                    .min_by(|a, b| (a[0] - mid_t).abs().total_cmp(&(b[0] - mid_t).abs()))
+                    .map(|pt| (pt[1], pt[2]))
+            });
+        let (eye_x, eye_y) = tracked_eye.unwrap_or_else(|| {
+            main_clip
+                .map(|c| (c.eye_x, c.eye_y))
+                .unwrap_or((0.50, 0.34))
+        });
 
         let synced_angle = project
             .clips
@@ -1199,7 +1212,7 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
         let mut video_start = sp.start;
         let mut video_end = sp.end;
         let mut kind = "main".to_string();
-        let lcut = 0.0f64;
+        let mut lcut = 0.0f64;
         let mut zoom = 1.0f64;
         let mut v_eye_x = eye_x;
         let mut v_eye_y = eye_y;
@@ -1223,8 +1236,9 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
                         !on_angle_cam
                     };
                     last_cam_switch_t = timeline_cursor;
-                    // Cut picture at the reviewed boundary. Extending it would
-                    // expose excluded frames and differ from live playback.
+                    if !is_opening && dur >= 1.5 && !project.story.screen.redact {
+                        lcut = 0.25;
+                    }
                 }
 
                 if on_angle_cam {

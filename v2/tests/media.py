@@ -19,7 +19,7 @@ class MediaTests(unittest.TestCase):
         self.dir = Path(tmp.name)
 
     def run_tool(self, *args, fail=False, env=None):
-        proc = subprocess.run(args, cwd=self.dir, capture_output=True, timeout=60,
+        proc = subprocess.run(args, cwd=self.dir, capture_output=True, stdin=subprocess.DEVNULL, timeout=60,
                               env={**os.environ, "XAI_API_KEY": "", "BOTCUT_LOCAL_MODEL": "", **(env or {})})
         self.assertEqual(proc.returncode != 0, fail, proc.stderr.decode())
         return proc.stdout
@@ -170,7 +170,9 @@ class MediaTests(unittest.TestCase):
             return frame[start:start + 390 * 4:4]
         self.assertGreater(max(strip(pixels("original.mp4"))), 230)
         self.assertLess(max(strip(pixels("masked.mp4"))), 20)
-        app = ENGINE.parents[3] / "playback/target/debug/botcut-playback"
+        app = ENGINE.parents[3] / "playback/target/release/botcut-playback"
+        if not app.is_file():
+            app = ENGINE.parents[3] / "playback/target/debug/botcut-playback"
         self.run_tool(app, "--check", path, env={"BOTCUT_FRAME_DIR": str(self.dir)})
         self.assertEqual(max(strip((self.dir / "seek-0.bgra").read_bytes())), 0)
         hold = masked["story"]["screen"]["holds"]["1"]
@@ -201,7 +203,9 @@ class MediaTests(unittest.TestCase):
         for shot in cut["timeline"]:
             self.assertEqual(shot["zoom"], 1.18)
             self.assertAlmostEqual(shot["eye_x"], .77, delta=.03)
-        app = ENGINE.parents[3] / "playback/target/debug/botcut-playback"
+        app = ENGINE.parents[3] / "playback/target/release/botcut-playback"
+        if not app.is_file():
+            app = ENGINE.parents[3] / "playback/target/debug/botcut-playback"
         self.run_tool(app, "--check", path, env={"BOTCUT_FRAME_DIR": str(self.dir)})
         self.run_tool(ENGINE, "export", path, "--out", "motion-out.mp4")
         def level(time):
@@ -502,7 +506,7 @@ fi
         original = path.read_bytes()
         out = self.dir / "Review package"
         self.run_tool(ENGINE, "campaign", path, "--out", out)
-        for name, size in (("wide", "1280x720"), ("square", "1080x1080"), ("vertical", "720x1280")):
+        for name, size in (("wide", "1920x1080"), ("square", "1080x1080"), ("vertical", "1080x1920")):
             folder = out / "current"
             actual = self.run_tool("ffprobe", "-v", "error", "-select_streams", "v:0",
                                    "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", folder / (name+".mp4"))

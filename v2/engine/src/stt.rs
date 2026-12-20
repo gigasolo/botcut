@@ -428,27 +428,38 @@ fn try_xai(wav_path: &Path, speech_segments: &[(f64, f64)]) -> Option<Vec<Transc
     } else {
         wav_path
     };
-    let out = Command::new("curl")
-        .args([
-            "-sS",
-            "--max-time",
-            "180",
-            "-X",
-            "POST",
-            "https://api.x.ai/v1/stt",
-            "-H",
-            &format!("Authorization: Bearer {}", api_key.trim()),
-            "-F",
-            "model=grok-voice-transcribe-2.0",
-            "-F",
-            "language=en",
-            "-F",
-            "filler_words=true",
-            "-F",
-            &format!("file=@{}", upload_path.display()),
-        ])
-        .output()
-        .ok()?;
+    let out = {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = Command::new("curl")
+            .args([
+                "-sS",
+                "--max-time",
+                "180",
+                "-X",
+                "POST",
+                "https://api.x.ai/v1/stt",
+                "-H",
+                "@-",
+                "-F",
+                "model=grok-voice-transcribe-2.0",
+                "-F",
+                "language=en",
+                "-F",
+                "filler_words=true",
+                "-F",
+                &format!("file=@{}", upload_path.display()),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = writeln!(stdin, "Authorization: Bearer {}", api_key.trim());
+        }
+        child.wait_with_output().ok()?
+    };
     if !out.status.success() {
         return None;
     }

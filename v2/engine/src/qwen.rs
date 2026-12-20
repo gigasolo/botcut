@@ -31,6 +31,7 @@ pub fn rank(route: &str, prompt: &str) -> Result<(String, String), String> {
     ))
 }
 
+#[allow(dead_code)]
 pub fn instruction(host: &str, prompt: &str) -> Result<String, String> {
     if !matches!(host, "huey" | "duey") {
         return Err("Unknown worker".into());
@@ -39,12 +40,22 @@ pub fn instruction(host: &str, prompt: &str) -> Result<String, String> {
     request(host, prompt, crate::ask::SYSTEM)
         .map_err(|_| format!("Qwen4 on {host} unavailable. Try Local."))
 }
+
+pub fn custom_prompt(host: &str, system: &'static str, prompt: &str) -> Result<String, String> {
+    if !matches!(host, "huey" | "duey") {
+        return Err("Unknown worker".into());
+    }
+    crate::events::stage(&format!("Qwen4 on {host} is reviewing the transcript"));
+    request(host, prompt, system)
+        .map_err(|_| format!("Qwen4 on {host} unavailable. Try Local."))
+}
 fn request(host: &str, prompt: &str, system: &'static str) -> Result<String, ()> {
+    let safe_system = system.replace('\'', "");
     let cmd = format!(
         r#"if ! curl -q -s --noproxy '*' --max-time 3 -o /dev/null http://127.0.0.1:11436/health </dev/null; then
 omarchy models start {MODEL} </dev/null >&2 || exit 1
 fi
-exec timeout -k 5 120 pi --mode rpc --no-session --no-tools --no-skills --no-mcp --no-context-files --no-prompt-templates --no-themes --no-approve --provider omarchy-local --model {MODEL} --thinking off --system-prompt '{system}'"#
+exec timeout -k 5 120 pi --mode rpc --no-session --no-tools --no-skills --no-mcp --no-context-files --no-prompt-templates --no-themes --no-approve --provider omarchy-local --model {MODEL} --thinking off --system-prompt '{safe_system}'"#
     );
     let mut child = Command::new("timeout")
         .arg("--foreground")

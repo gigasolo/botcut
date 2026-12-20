@@ -113,9 +113,10 @@ struct Studio {
     rev: String,
     draft: Value,
     drafts: std::collections::HashMap<u64, Value>,
-    fields: [input::Field; 4],
+    fields: [input::Field; 6],
     field: Option<usize>,
     inputs: Vec<FocusHandle>,
+    scrub_bounds: Bounds<Pixels>,
     custom: bool,
     advanced: bool,
     finishing: bool,
@@ -139,7 +140,7 @@ struct Studio {
     mode: u8,
     panel: Panel,
     caption: bool,
-    guides: bool,
+    guides: u8,
     burn: bool,
     reviewed: bool,
     superwhisper: bool,
@@ -152,6 +153,9 @@ struct Studio {
     message: String,
     failed: bool,
     output: Option<PathBuf>,
+    output_is_dir: bool,
+    valid_thumbs: std::collections::HashMap<String, PathBuf>,
+    fast_edit: Option<(String, bool, mpsc::Receiver<Result<(Vec<u8>, String)>>)>,
     repair: Option<PathBuf>,
     undo: Vec<Value>,
     redo: Vec<Value>,
@@ -177,6 +181,7 @@ impl Studio {
             fields: Default::default(),
             field: None,
             inputs: vec![],
+            scrub_bounds: Bounds::default(),
             custom: false,
             advanced: false,
             finishing: false,
@@ -200,7 +205,7 @@ impl Studio {
             mode: 0,
             panel: Panel::Moments,
             caption: true,
-            guides: false,
+            guides: 0,
             burn: false,
             reviewed: false,
             superwhisper: false,
@@ -213,6 +218,9 @@ impl Studio {
             message: "Ready to import".into(),
             failed: false,
             output: None,
+            output_is_dir: false,
+            valid_thumbs: Default::default(),
+            fast_edit: None,
             repair: None,
             undo: vec![],
             redo: vec![],
@@ -256,11 +264,22 @@ impl Studio {
         cx.notify()
     }
     fn tick(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let mut dirty = false;
         if let Some((kind, result)) = self.dialog.as_ref().and_then(|r| r.try_recv().ok()) {
             self.dialog = None;
             let r = result.and_then(|s| self.answer(kind, s));
             self.report(r);
-            cx.notify()
+            dirty = true;
+        }
+        if let Some(done) = self
+            .fast_edit
+            .as_ref()
+            .and_then(|(_, _, rx)| rx.try_recv().ok())
+        {
+            let (title, is_switch, _) = self.fast_edit.take().unwrap();
+            let r = self.finish_fast_edit(title, is_switch, done);
+            self.report(r);
+            dirty = true;
         }
         if let Some(result) = self.job.as_mut().and_then(Job::poll) {
             let job = self.job.take().unwrap();
@@ -280,24 +299,24 @@ impl Studio {
                 }
                 self.report(r)
             }
-            cx.notify()
+            dirty = true;
         }
         if let Some(route) = self.route.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.route = None;
             self.sw_mode = route;
-            cx.notify()
+            dirty = true;
         }
         match self.poll_preview() {
             Ok(false) => {}
-            Ok(true) => cx.notify(),
+            Ok(true) => dirty = true,
             Err(e) => {
                 self.report(Err(e));
-                cx.notify()
+                dirty = true;
             }
         }
         if self.busy() && self.last.elapsed() >= Duration::from_millis(250) {
             self.last = Instant::now();
-            cx.notify()
+            dirty = true;
         }
         if let Some(old) = self.expired.take() {
             let _ = w.drop_image(old);
@@ -307,13 +326,13 @@ impl Studio {
             if let Some(e) = d.error.take() {
                 self.failed = true;
                 self.message = e;
-                cx.notify()
+                dirty = true;
             }
             if d.playing != self.playing || (d.time - self.time).abs() > 0.015 || d.frame.is_some()
             {
                 self.playing = d.playing;
                 self.time = d.time;
-                cx.notify()
+                dirty = true;
             }
             if let Some(f) = d.frame.take() {
                 if let Some((start, t)) = self.seek_at
@@ -328,8 +347,11 @@ impl Studio {
                 if let Some(old) = self.frame.replace(img) {
                     let _ = w.drop_image(old);
                 }
-                cx.notify()
+                dirty = true;
             }
+        }
+        if dirty {
+            cx.notify();
         }
         if self.silent && self.started.elapsed() > Duration::from_secs(5) {
             eprintln!(
@@ -351,24 +373,58 @@ impl Studio {
             return;
         }
         use Intent::*;
-        let a = match (e.keystroke.modifiers.control, e.keystroke.key.as_str()) {
-            (true, "o") => Prompt(crate::Prompt::Open),
-            (true, "k") | (_, "?" | "/") => Panel(crate::Panel::Keys),
-            (true, "z") => Undo(e.keystroke.modifiers.shift),
-            (true, "y") => Undo(true),
-            (true, "e") => Panel(crate::Panel::Export),
-            (_, "space") => Play,
-            (_, "m") => Mute,
-            (_, "f") => Focus,
-            (_, "j") => Guides,
-            (_, "c") => Caption,
-            (_, "escape") => {
+        let a = match (
+            e.keystroke.modifiers.control,
+            e.keystroke.modifiers.shift,
+            e.keystroke.key.as_str(),
+        ) {
+            (true, _, "o") => Prompt(crate::Prompt::Open),
+            (true, _, "k") | (_, _, "?" | "/") => Panel(crate::Panel::Keys),
+            (true, true, "z") | (true, _, "y") => Undo(true),
+            (true, false, "z") => Undo(false),
+            (true, _, "e") => Panel(crate::Panel::Export),
+            (_, _, "space" | "k") => Play,
+            (_, _, "m") => Mute,
+            (_, _, "f") => Focus,
+            (_, _, "j") => Guides,
+            (_, _, "c") => Caption,
+            (_, _, "v") => {
+                if let Some(id) = self.compare {
+                    Switch(id)
+                } else {
+                    return;
+                }
+            }
+            (_, _, "p") => {
+                if let Some(i) = self.selected {
+                    Edit("pin", i)
+                } else {
+                    return;
+                }
+            }
+            (_, _, "delete" | "backspace") => {
+                if let Some(i) = self.selected {
+                    Edit("cut", i)
+                } else {
+                    return;
+                }
+            }
+            (_, _, "escape") => {
                 self.mode = 0;
                 self.panel = crate::Panel::Moments;
                 LoopOff
             }
-            (_, "left" | "right") => {
-                self.seek(self.time + if e.keystroke.key == "left" { -2. } else { 2. });
+            (_, shift, "left" | "right") => {
+                let step = if shift { 0.1 } else { 2.0 };
+                self.seek(self.time + if e.keystroke.key == "left" { -step } else { step });
+                return;
+            }
+            (_, _, "," | ".") => {
+                self.seek(self.time + if e.keystroke.key == "," { -0.1 } else { 0.1 });
+                return;
+            }
+            (_, _, "h" | "l") => {
+                self.seek(self.time + if e.keystroke.key == "h" { -5.0 } else { 5.0 });
                 return;
             }
             _ => return,
@@ -408,7 +464,7 @@ fn main() -> Result<()> {
                         let focus = cx.focus_handle();
                         window.focus(&focus, cx);
                         let mut v = Studio::new(Some(focus), smoke);
-                        v.inputs = (0..4).map(|_| cx.focus_handle().tab_stop(true)).collect();
+                        v.inputs = (0..6).map(|_| cx.focus_handle().tab_stop(true)).collect();
                         if !args.is_empty() {
                             let r = v.open(args.into_iter().map(PathBuf::from).collect());
                             v.report(r)

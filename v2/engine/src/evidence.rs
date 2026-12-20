@@ -8,7 +8,7 @@ use std::{
 
 const W: usize = 80;
 const H: usize = 46;
-fn delta(a: &[u8], b: &[u8]) -> (bool, Option<[f64; 2]>) {
+fn delta_region(a: &[u8], b: &[u8]) -> (bool, Option<[f64; 2]>, Option<[f64; 4]>) {
     let (mut n, mut x, mut y) = (0, 0, 0);
     let (mut left, mut top, mut right, mut bottom) = (W, H, 0, 0);
     for (i, (v, u)) in a.iter().zip(b).enumerate() {
@@ -25,6 +25,15 @@ fn delta(a: &[u8], b: &[u8]) -> (bool, Option<[f64; 2]>) {
         bottom = bottom.max(py);
     }
     let localized = (4..=450).contains(&n) && right - left < W / 2 && bottom - top < H / 2;
+    let region = if n >= 4 && right >= left && bottom >= top {
+        let bw = (right - left + 1) as f64 / W as f64;
+        let bh = (bottom - top + 1) as f64 / H as f64;
+        let cx = (x as f64 / n as f64 + 0.5) / W as f64;
+        let cy = (y as f64 / n as f64 + 0.5) / H as f64;
+        Some([cx, cy, bw, bh])
+    } else {
+        None
+    };
     (
         n > W * H / 18,
         localized.then(|| {
@@ -33,7 +42,14 @@ fn delta(a: &[u8], b: &[u8]) -> (bool, Option<[f64; 2]>) {
                 (y as f64 / n as f64 + 0.5) / H as f64,
             ]
         }),
+        region,
     )
+}
+
+#[cfg(test)]
+fn delta(a: &[u8], b: &[u8]) -> (bool, Option<[f64; 2]>) {
+    let (big, pt, _) = delta_region(a, b);
+    (big, pt)
 }
 
 // A branch from a pre-analysis version can reuse a newer sibling's
@@ -84,11 +100,12 @@ pub fn index(p: &mut Project) -> Result<(), String> {
         };
         p.story.changes.insert(c.id, result.0);
         p.story.activity.insert(c.id, result.1);
+        p.story.regions.insert(c.id, result.2);
     }
     Ok(())
 }
 
-fn scan(c: &crate::edl::Clip, hardware: bool) -> Result<(Vec<f64>, Vec<[f64; 3]>), String> {
+fn scan(c: &crate::edl::Clip, hardware: bool) -> Result<(Vec<f64>, Vec<[f64; 3]>, Vec<[f64; 5]>), String> {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-nostdin", "-v", "error", "-threads", "4"]);
     let filter = if hardware {
@@ -115,17 +132,23 @@ fn scan(c: &crate::edl::Clip, hardware: bool) -> Result<(Vec<f64>, Vec<[f64; 3]>
         .map_err(|e| e.to_string())?;
     let mut pipe = child.stdout.take().unwrap();
     let (mut old, mut frame) = ([0u8; W * H], [0u8; W * H]);
-    let (mut changes, mut activity) = (vec![], vec![]);
+    let (mut changes, mut activity, mut regions) = (vec![], vec![], vec![]);
     let mut i = 0;
     while pipe.read_exact(&mut frame).is_ok() {
         if i > 0 {
-            let (big, point) = delta(&old, &frame);
+            let (big, point, region) = delta_region(&old, &frame);
             let t = i as f64 / 2.;
             if big {
                 changes.push(t)
             }
             if let Some([x, y]) = point {
                 activity.push([t, x, y])
+            }
+            if let Some([cx, cy, bw, bh]) = region {
+                // Keep bounded UI changes (dialogs, panels, switches) for action+result framing
+                if bw < 0.78 && bh < 0.78 {
+                    regions.push([t, cx, cy, bw, bh]);
+                }
             }
         }
         std::mem::swap(&mut old, &mut frame);
@@ -146,7 +169,7 @@ fn scan(c: &crate::edl::Clip, hardware: bool) -> Result<(Vec<f64>, Vec<[f64; 3]>
     if hardware && i == 0 {
         return Err("No decoded samples".into());
     }
-    Ok((changes, activity))
+    Ok((changes, activity, regions))
 }
 
 #[test]
@@ -212,6 +235,7 @@ pub fn review(p: &mut Project) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn classify(payload: &str) -> Result<String, String> {
     use serde_json::json;
     events::stage("Grok 4.7 is reading your request");

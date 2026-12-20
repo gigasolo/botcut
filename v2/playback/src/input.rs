@@ -153,7 +153,13 @@ impl Field {
             "backspace" | "delete" => {
                 if sel.is_empty() {
                     self.anchor = if e.keystroke.key == "backspace" {
-                        prev
+                        if mods.control {
+                            word_prev(&self.text, self.cursor)
+                        } else {
+                            prev
+                        }
+                    } else if mods.control {
+                        word_next(&self.text, self.cursor)
                     } else {
                         next
                     }
@@ -172,6 +178,8 @@ impl Field {
                     "end" => self.text.len(),
                     "left" if !mods.shift && !sel.is_empty() => sel.start,
                     "right" if !mods.shift && !sel.is_empty() => sel.end,
+                    "left" if mods.control => word_prev(&self.text, self.cursor),
+                    "right" if mods.control => word_next(&self.text, self.cursor),
                     "left" => prev,
                     _ => next,
                 };
@@ -302,7 +310,36 @@ mod tests {
     }
 }
 
-pub const KEYS: [&str; 4] = ["brief", "limit", "reference", "ask"];
+pub const KEYS: [&str; 6] = ["brief", "limit", "reference", "ask", "headline", "brand_name"];
+
+fn word_prev(s: &str, cursor: usize) -> usize {
+    let before = &s[..cursor.min(s.len())];
+    let trimmed = before.trim_end_matches(|c: char| !c.is_alphanumeric());
+    trimmed
+        .rfind(|c: char| !c.is_alphanumeric())
+        .map_or(0, |i| i + trimmed[i..].chars().next().map_or(1, char::len_utf8))
+}
+
+fn word_next(s: &str, cursor: usize) -> usize {
+    let mut i = cursor.min(s.len());
+    let rest = &s[i..];
+    let mut iter = rest.char_indices().peekable();
+    while let Some((_, c)) = iter.peek() {
+        if c.is_alphanumeric() {
+            break;
+        }
+        iter.next();
+    }
+    while let Some((off, c)) = iter.peek() {
+        if !c.is_alphanumeric() {
+            return i + *off;
+        }
+        i = cursor.min(s.len());
+        iter.next();
+    }
+    s.len()
+}
+
 impl Studio {
     pub fn reset_fields(&mut self) {
         self.fields = [
@@ -310,11 +347,16 @@ impl Studio {
             Field::new(&limit_text(&self.draft["limit"])),
             Field::new(txt(&self.draft["reference"])),
             Field::multiline(txt(&self.draft["ask"])),
+            Field::new(txt(&self.draft["headline"])),
+            Field::new(txt(&self.draft["brand_name"])),
         ];
         self.field = None;
     }
     fn active(&mut self) -> Option<&mut Field> {
-        if self.panel != Panel::Brief || self.busy() || self.confirm.is_some() {
+        if !matches!(self.panel, Panel::Brief | Panel::Moments)
+            || self.busy()
+            || self.confirm.is_some()
+        {
             return None;
         }
         self.fields.get_mut(self.field?)
@@ -347,7 +389,25 @@ impl Studio {
         if self.active().is_none() {
             return false;
         }
-        if e.keystroke.key == "escape" || (e.keystroke.key == "enter" && self.field != Some(0)) {
+        let field_idx = self.field.unwrap();
+        let is_enter = e.keystroke.key == "enter";
+        // Quick Ask bar on Moments (or Ctrl+Enter in Ask): submit instruction immediately!
+        if is_enter
+            && field_idx == 3
+            && (self.panel == Panel::Moments || e.keystroke.modifiers.control)
+            && !self.fields[3].text.trim().is_empty()
+        {
+            self.sync_field();
+            w.focus(self.focus.as_ref().unwrap(), cx);
+            self.field = None;
+            self.asking = true;
+            cx.stop_propagation();
+            self.act(Intent::Create, cx);
+            return true;
+        }
+        if e.keystroke.key == "escape"
+            || (is_enter && !matches!(field_idx, 0 | 3))
+        {
             w.focus(self.focus.as_ref().unwrap(), cx);
             self.field = None;
             cx.stop_propagation();
@@ -367,36 +427,51 @@ fn limit_text(v: &Value) -> String {
 
 impl Studio {
     pub fn field_view(&self, n: usize, w: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let placeholder = match n {
+            0 => "Describe what this cut should show…",
+            1 => "30",
+            2 => "e.g. GigaStreamer v0.8.0",
+            3 => "Ask BotCut… e.g. Remove fillers, Cut pricing, Start earlier",
+            4 => "Top bar headline (optional)…",
+            5 => "Brand name (optional)…",
+            _ => "",
+        };
         let f = &self.fields[n];
         let focus = self.inputs[n].clone();
         let active = focus.is_focused(w);
-        let mut text = f.text.clone();
+        let empty = f.text.is_empty();
+        let display_text = if empty {
+            placeholder.to_string()
+        } else {
+            f.text.clone()
+        };
         let mut highlights = vec![];
-        let caret = active && f.selection().is_empty();
-        if caret {
-            text.insert(f.cursor, '▏');
+        if empty {
             highlights.push((
-                f.cursor..f.cursor + '▏'.len_utf8(),
+                0..display_text.len(),
                 HighlightStyle {
-                    color: Some(gpui::rgb_to_hsla(rgb(0x7393ff))),
+                    color: Some(gpui::rgb_to_hsla(rgb(0x7e7b74))),
                     ..Default::default()
                 },
             ));
-        } else if active {
+        } else if active && !f.selection().is_empty() {
             highlights.push((
                 f.selection(),
                 HighlightStyle {
                     background_color: Some(gpui::rgb_to_hsla(rgb(0x304e91))),
                     ..Default::default()
                 },
-            ))
+            ));
         }
-        let styled = StyledText::new(text).with_highlights(highlights);
+        let styled = StyledText::new(display_text).with_highlights(highlights);
         let layout = styled.layout().clone();
+        let paint_layout = layout.clone();
         let scroll_to =
-            (active && f.reveal_cursor()).then(|| (f.scroll.clone(), layout.clone(), f.cursor));
+            (active && !empty && f.reveal_cursor()).then(|| (f.scroll.clone(), layout.clone(), f.cursor));
+        let show_caret = active && f.selection().is_empty();
+        let caret_index = if empty { 0 } else { f.cursor };
         let view = cx.entity();
-        let at = f.cursor;
+        let multiline_box = (n == 0 || n == 3) && self.panel == Panel::Brief;
         div()
             .flex()
             .flex_col()
@@ -406,25 +481,29 @@ impl Studio {
             .tab_stop(true)
             .cursor_text()
             .bg(rgb(0x121210))
-            .text_size(px(16.))
+            .text_size(px(14.))
             .p_2()
-            .min_h(px(if n == 0 || n == 3 { 64. } else { 38. }))
+            .min_h(px(if multiline_box { 60. } else { 36. }))
             .flex_none()
             .border_1()
             .rounded_md()
             .border_color(rgb(if active { 0x7393ff } else { 0x54524b }))
-            .when(n == 0 || n == 3, |d| {
-                d.max_h(px(116.))
+            .when(multiline_box, |d| {
+                d.max_h(px(112.))
                     .overflow_y_scroll()
                     .track_scroll(&f.scroll)
             })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                    let mut i = layout.index_for_position(e.position).unwrap_or_else(|i| i);
-                    if caret && i > at {
-                        i = i.saturating_sub('▏'.len_utf8()).max(at)
-                    }
+                    let i = if s.fields[n].text.is_empty() {
+                        0
+                    } else {
+                        layout
+                            .index_for_position(e.position)
+                            .unwrap_or_else(|i| i)
+                            .min(s.fields[n].text.len())
+                    };
                     s.fields[n].place_cursor(i, e.modifiers.shift);
                     s.field = Some(n);
                     w.focus(&s.inputs[n], cx);
@@ -437,12 +516,24 @@ impl Studio {
                     canvas(
                         |_, _, _| (),
                         move |bounds, _, window, cx| {
+                            if show_caret {
+                                let pos = paint_layout
+                                    .position_for_index(caret_index)
+                                    .unwrap_or_else(|| {
+                                        point(bounds.origin.x + px(8.), bounds.origin.y + px(8.))
+                                    });
+                                #[allow(deprecated)]
+                                window.paint_quad(fill(
+                                    Bounds::new(pos, size(px(2.), px(18.))),
+                                    rgb(0x7393ff),
+                                ));
+                            }
                             if let Some((scroll, text, index)) = scroll_to
-                                && let Some(point) = text.position_for_index(index)
+                                && let Some(pt) = text.position_for_index(index)
                             {
                                 let lo = scroll.bounds().top() + px(4.);
                                 let hi = (scroll.bounds().bottom() - px(32.)).max(lo);
-                                let delta = point.y.clamp(lo, hi) - point.y;
+                                let delta = pt.y.clamp(lo, hi) - pt.y;
                                 if delta != px(0.) {
                                     let mut offset = scroll.offset();
                                     offset.y += delta;

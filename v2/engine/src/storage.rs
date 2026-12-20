@@ -61,6 +61,29 @@ pub fn workspace(edl: &Path) -> Result<(PathBuf, File), String> {
     Ok((dir, lock))
 }
 
+pub fn verify_sources(p: &Project) -> Result<(), String> {
+    if !p.music_path.is_empty() {
+        let key = identity(Path::new(&p.music_path))?;
+        if !p.story.music_source.is_empty() && key != p.story.music_source {
+            return Err("The music changed. Reimport it before continuing.".into());
+        }
+    }
+    for c in &p.clips {
+        let key = identity(Path::new(&c.path))?;
+        if let Some(previous) = p.story.sources.get(&c.id) {
+            if *previous != key {
+                return Err(format!(
+                    "{} changed. Import the new recording before continuing.",
+                    c.name
+                ));
+            }
+        } else {
+            return Err(format!("Missing source fingerprint for {}.", c.name));
+        }
+    }
+    Ok(())
+}
+
 pub fn check_sources(p: &mut Project) -> Result<(), String> {
     if !p.music_path.is_empty() {
         let key = identity(Path::new(&p.music_path))?;

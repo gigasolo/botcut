@@ -544,36 +544,78 @@ pub fn sync_second_camera(main_buf: &AudioBuffer, other_buf: &AudioBuffer) -> Sy
     let max_lag = (a.len().max(b.len())).min(6000) as isize; // up to ±60s
     let min_overlap = (a.len().min(b.len()) / 3).clamp(30, 500);
 
-    let mut best_lag = 0isize;
-    let mut best_corr = -1.0f64;
-
-    for lag in -max_lag..=max_lag {
+    let corr_at = |x: &[f32], y: &[f32], lag: isize, min_ov: usize| -> Option<f64> {
         let a_start = (-lag).max(0) as usize;
         let b_start = lag.max(0) as usize;
-        if a_start >= a.len() || b_start >= b.len() {
-            continue;
+        if a_start >= x.len() || b_start >= y.len() {
+            return None;
         }
-        let overlap = (a.len() - a_start).min(b.len() - b_start);
-        if overlap < min_overlap {
-            continue;
+        let overlap = (x.len() - a_start).min(y.len() - b_start);
+        if overlap < min_ov {
+            return None;
         }
-
         let mut dot = 0.0f64;
         let mut na = 0.0f64;
         let mut nb = 0.0f64;
         for i in 0..overlap {
-            let va = a[a_start + i] as f64;
-            let vb = b[b_start + i] as f64;
+            let va = x[a_start + i] as f64;
+            let vb = y[b_start + i] as f64;
             dot += va * vb;
             na += va * va;
             nb += vb * vb;
         }
         let denom = (na * nb).sqrt();
         if denom > 1e-9 {
-            let corr = dot / denom;
-            if corr > best_corr {
-                best_corr = corr;
-                best_lag = lag;
+            Some(dot / denom)
+        } else {
+            None
+        }
+    };
+
+    // Coarse-to-fine search: 10x downsampled (10 Hz) scan finds top peaks (~100x faster),
+    // then refine at full 100 Hz resolution around the best coarse peaks.
+    let mut best_lag = 0isize;
+    let mut best_corr = -1.0f64;
+
+    if max_lag > 200 {
+        let downsample = |src: &[f32]| -> Vec<f32> {
+            src.chunks(10)
+                .map(|c| c.iter().copied().fold(0.0f32, f32::max))
+                .collect()
+        };
+        let ca = downsample(&a);
+        let cb = downsample(&b);
+        let c_max_lag = max_lag / 10;
+        let c_min_ov = (min_overlap / 10).max(5);
+        let mut peaks: Vec<(f64, isize)> = Vec::new();
+        for clag in -c_max_lag..=c_max_lag {
+            if let Some(c) = corr_at(&ca, &cb, clag, c_min_ov) {
+                peaks.push((c, clag));
+            }
+        }
+        peaks.sort_by(|x, y| y.0.total_cmp(&x.0));
+        let mut tested = std::collections::HashSet::new();
+        for &(_, clag) in peaks.iter().take(6) {
+            let center = clag * 10;
+            for lag in (center - 25).max(-max_lag)..=(center + 25).min(max_lag) {
+                if !tested.insert(lag) {
+                    continue;
+                }
+                if let Some(c) = corr_at(&a, &b, lag, min_overlap) {
+                    if c > best_corr {
+                        best_corr = c;
+                        best_lag = lag;
+                    }
+                }
+            }
+        }
+    } else {
+        for lag in -max_lag..=max_lag {
+            if let Some(c) = corr_at(&a, &b, lag, min_overlap) {
+                if c > best_corr {
+                    best_corr = c;
+                    best_lag = lag;
+                }
             }
         }
     }
@@ -660,14 +702,17 @@ pub fn apply_sidechain_ducking(
     let xfade = ((sr * 0.5) as usize).min(music_frames / 4).max(1);
     let loop_len = (music_frames - xfade).max(1);
 
-    let duck_floor = (0.12 - 0.04 * audio_polish as f32).clamp(0.06, 0.16);
-    let base_gain = 0.42f32;
+    let duck_floor = (0.10 - 0.03 * audio_polish as f32).clamp(0.05, 0.12);
+    let base_gain = 0.24f32;
+    let fade_in_frames = ((sr * 0.6) as usize).min(total_frames / 4).max(1);
+    let fade_out_frames = ((sr * 1.2) as usize).min(total_frames / 3).max(1);
     let mut env = 0.0f32;
 
     for f in 0..total_frames {
-        let sl = speech_stereo[f * 2].abs();
-        let sr_sample = speech_stereo[f * 2 + 1].abs();
-        let level = sl.max(sr_sample);
+        let sl = speech_stereo[f * 2];
+        let sr_sample = speech_stereo[f * 2 + 1];
+        // RMS-like energy envelope (avoids pumping on single transient spikes)
+        let level = ((sl * sl + sr_sample * sr_sample) * 0.5).sqrt();
 
         if level > env {
             env = attack_coeff * env + (1.0 - attack_coeff) * level;
@@ -675,9 +720,18 @@ pub fn apply_sidechain_ducking(
             env = release_coeff * env + (1.0 - release_coeff) * level;
         }
 
-        // Map speech envelope [0.01 .. 0.12] -> duck factor [0.0 .. 1.0]
-        let duck = ((env - 0.01) / 0.11).clamp(0.0, 1.0);
-        let gain = base_gain * (1.0 - duck) + duck_floor * duck;
+        // Map speech envelope [0.008 .. 0.10] -> duck factor [0.0 .. 1.0]
+        let duck = ((env - 0.008) / 0.092).clamp(0.0, 1.0);
+        let mut gain = base_gain * (1.0 - duck) + duck_floor * duck;
+
+        // Smooth bookend fades so music never chops in or out abruptly
+        if f < fade_in_frames {
+            gain *= (f as f32 / fade_in_frames as f32 * FRAC_PI_2).sin();
+        }
+        let rem = total_frames.saturating_sub(1 + f);
+        if rem < fade_out_frames {
+            gain *= (rem as f32 / fade_out_frames as f32 * FRAC_PI_2).sin();
+        }
 
         // Crossfaded music loop sample
         let pos = f % loop_len;
@@ -732,8 +786,13 @@ pub fn mix_timeline(project: &Project, cache_dir: &Path, out_wav: &Path) -> Resu
         .map(|c| c.id)
         .unwrap_or(0);
     let room_tone: Vec<f32> = if let Some(main_buf) = clip_audio.get(&main_clip_id) {
-        let vad = detect_speech_segments(main_buf);
-        sample_room_tone(main_buf, &vad.silences, 2.0)
+        let existing = project.silences_for(main_clip_id);
+        if !existing.is_empty() {
+            sample_room_tone(main_buf, existing, 2.0)
+        } else {
+            let vad = detect_speech_segments(main_buf);
+            sample_room_tone(main_buf, &vad.silences, 2.0)
+        }
     } else {
         vec![0.0; sr as usize * 4]
     };
@@ -742,6 +801,22 @@ pub fn mix_timeline(project: &Project, cache_dir: &Path, out_wav: &Path) -> Resu
     let mut mix = vec![0.0f32; total_frames * 2];
     let polish = project.dials.audio_polish.clamp(0.0, 1.0) as f32;
     let rt_gain = 0.25 + 0.75 * polish;
+
+    // Per-clip loudness leveling for multi-clip projects (clamped +/-12 dB to -20 dBFS target)
+    let multi_clip = clip_audio.len() > 1;
+    let clip_gains: HashMap<usize, f32> = project
+        .clips
+        .iter()
+        .map(|c| {
+            let g = if multi_clip && c.rms_db > -50.0 && c.rms_db < -3.0 {
+                let delta_db = (-20.0 - c.rms_db).clamp(-12.0, 12.0);
+                10.0f32.powf(delta_db as f32 / 20.0)
+            } else {
+                1.0
+            };
+            (c.id, g)
+        })
+        .collect();
 
     for (idx, seg) in project.timeline.iter().enumerate() {
         let out_start = ((seg.timeline_start * sr as f64).round() as usize).min(total_frames);
@@ -760,6 +835,12 @@ pub fn mix_timeline(project: &Project, cache_dir: &Path, out_wav: &Path) -> Resu
             0.025
         };
         let fade_frames = ((sr as f64 * fade_ms).round() as usize).min(seg_frames / 3);
+        let clip_gain = *clip_gains.get(&seg.audio_clip_id).unwrap_or(&1.0);
+
+        let has_adjacent_next = idx + 1 < project.timeline.len()
+            && ((project.timeline[idx + 1].timeline_start * sr as f64).round() as usize)
+                .min(total_frames)
+                == out_end;
 
         if let Some(buf) = clip_audio.get(&seg.audio_clip_id) {
             let stereo = &buf.samples;
@@ -776,21 +857,44 @@ pub fn mix_timeline(project: &Project, cache_dir: &Path, out_wav: &Path) -> Resu
                 if fade_frames > 0 && i < fade_frames {
                     let t = i as f32 / fade_frames as f32;
                     g = (t * FRAC_PI_2).sin();
-                } else if fade_frames > 0 && i >= seg_frames - fade_frames {
+                } else if !has_adjacent_next && fade_frames > 0 && i >= seg_frames - fade_frames {
                     let t = (seg_frames - 1 - i) as f32 / fade_frames as f32;
                     g = (t * FRAC_PI_2).sin();
                 }
 
                 let dst = (out_start + i) * 2;
-                mix[dst] += stereo[sf * 2] * g;
-                mix[dst + 1] += stereo[sf * 2 + 1] * g;
+                mix[dst] += stereo[sf * 2] * g * clip_gain;
+                mix[dst + 1] += stereo[sf * 2 + 1] * g * clip_gain;
 
-                // Blend room-tone seam fill across fade boundaries
-                if fade_frames > 0 && (i < fade_frames || i >= seg_frames - fade_frames) {
+                // Blend room-tone seam fill only on outer bookends (interior joins get true overlap below)
+                if fade_frames > 0
+                    && ((idx == 0 && i < fade_frames)
+                        || (!has_adjacent_next && i >= seg_frames - fade_frames))
+                {
                     let rt_weight = (1.0 - g) * rt_gain;
                     let rtf = (out_start + i) % rt_frames;
                     mix[dst] += room_tone[rtf * 2] * rt_weight;
                     mix[dst + 1] += room_tone[rtf * 2 + 1] * rt_weight;
+                }
+            }
+
+            // True equal-power overlap tail into the start of the NEXT segment (cos^2 + sin^2 = 1!)
+            if has_adjacent_next && fade_frames > 0 {
+                let overlap = fade_frames.min(total_frames.saturating_sub(out_end));
+                let tail_src = src_start + seg_frames;
+                for k in 0..overlap {
+                    let sf = tail_src + k;
+                    let dst = (out_end + k) * 2;
+                    let t = k as f32 / overlap as f32;
+                    let g_out = (t * FRAC_PI_2).cos();
+                    if sf < src_total {
+                        mix[dst] += stereo[sf * 2] * g_out * clip_gain;
+                        mix[dst + 1] += stereo[sf * 2 + 1] * g_out * clip_gain;
+                    } else {
+                        let rtf = (out_end + k) % rt_frames;
+                        mix[dst] += room_tone[rtf * 2] * g_out * rt_gain;
+                        mix[dst + 1] += room_tone[rtf * 2 + 1] * g_out * rt_gain;
+                    }
                 }
             }
         }

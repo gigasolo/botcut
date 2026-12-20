@@ -110,20 +110,16 @@ impl Studio {
         self.repair = None;
         self.retry = None;
         self.output = None;
+        self.output_is_dir = false;
         if files
             .iter()
             .any(|p| p.extension().is_some_and(|s| s == "json"))
         {
             ensure!(files.len() == 1, "Open one project at a time");
             let pending = jobs::recover(src)?;
-            let check = Command::new(jobs::engine())
-                .arg("verify")
-                .arg(src)
-                .output()
-                .context("Start botcut-engine")?;
-            if !check.status.success() {
+            if let Err(err) = botcut_engine::verify_project(src) {
                 self.repair = Some(src.clone());
-                anyhow::bail!("{}", String::from_utf8_lossy(&check.stderr).trim())
+                anyhow::bail!("{err}")
             }
             self.load(src.clone(), true)?;
             if let Some(message) = pending {
@@ -162,8 +158,25 @@ impl Studio {
             output: None,
         })
     }
+    fn refresh_thumbs(&mut self) {
+        self.valid_thumbs.clear();
+        if let Some(map) = self.p["story"]["thumbs"].as_object() {
+            for (k, v) in map {
+                if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+                    let pb = PathBuf::from(s);
+                    if pb.is_file() {
+                        self.valid_thumbs.insert(k.clone(), pb);
+                    }
+                }
+            }
+        }
+    }
     fn load(&mut self, file: PathBuf, reset: bool) -> Result<()> {
         let bytes = std::fs::read(&file)?;
+        let rev = jobs::digest(&bytes);
+        self.load_bytes(file, bytes, rev, reset)
+    }
+    fn load_bytes(&mut self, file: PathBuf, bytes: Vec<u8>, rev: String, reset: bool) -> Result<()> {
         let p: Value = serde_json::from_slice(&bytes)?;
         let switch = !reset && version(&p) != version(&self.p);
         self.message = format!("V{} ready · {}", version(&p), clock(duration(&p)));
@@ -202,21 +215,84 @@ impl Studio {
         self.reopen = false;
         self.seek_at = None;
         self.reviewed = false;
-        self.rev = jobs::digest(&bytes);
+        self.rev = rev;
         self.file = file;
         self.failed = false;
         self.repair = None;
         self.selected = None;
-        self.playing = false;
-        self.time = 0.;
-        self.expired = self.frame.take();
-        self.player = Some(
-            self.prepared
-                .take()
-                .unwrap_or_else(|| Timeline::start(snapshot(&p), self.silent)),
-        );
-        self.send(Control::Mute(self.muted));
+        // Skip full GStreamer teardown when the mastered audio and video timeline spans are unchanged
+        // (e.g. pinning a moment or correcting caption spelling).
+        let same_media = !reset
+            && !switch
+            && self.player.is_some()
+            && self.prepared.is_none()
+            && p["preview_audio"] == self.p["preview_audio"]
+            && p["timeline"] == self.p["timeline"]
+            && p["story"]["screen"] == self.p["story"]["screen"];
+        if !same_media {
+            self.playing = false;
+            self.time = 0.;
+            self.expired = self.frame.take();
+            self.player = Some(
+                self.prepared
+                    .take()
+                    .unwrap_or_else(|| Timeline::start(snapshot(&p), self.silent)),
+            );
+            self.send(Control::Mute(self.muted));
+        }
         self.p = p;
+        self.refresh_thumbs();
+        Ok(())
+    }
+    pub(super) fn finish_fast_edit(
+        &mut self,
+        title: String,
+        is_switch: bool,
+        res: Result<(Vec<u8>, String)>,
+    ) -> Result<()> {
+        let (bytes, rev) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                if e.to_string().to_lowercase().contains("changed") {
+                    self.reopen = !self.file.as_os_str().is_empty();
+                }
+                return Err(e);
+            }
+        };
+        let old = snapshot(&self.p);
+        let t = self.time;
+        let same_media = !is_switch
+            && serde_json::from_slice::<Value>(&bytes).ok().is_some_and(|np| {
+                np["preview_audio"] == self.p["preview_audio"]
+                    && np["timeline"] == self.p["timeline"]
+                    && np["story"]["screen"] == self.p["story"]["screen"]
+            });
+        self.load_bytes(self.file.clone(), bytes, rev, false)?;
+        if version(&old) != version(&self.p) {
+            self.returning = is_switch;
+        }
+        if version(&old) == version(&self.p) {
+            match title.as_str() {
+                "Undo" => {
+                    self.undo.pop();
+                    self.redo.push(old)
+                }
+                "Redo" => {
+                    self.redo.pop();
+                    self.undo.push(old)
+                }
+                _ => {
+                    self.redo.clear();
+                    self.undo.push(old);
+                    if self.undo.len() > 30 {
+                        self.undo.remove(0);
+                    }
+                }
+            }
+            if !same_media {
+                self.seek(t);
+            }
+        }
         Ok(())
     }
     pub(super) fn request(&self, op: &str, title: String) -> Request {
@@ -245,12 +321,14 @@ impl Studio {
         self.message = r.title;
         self.failed = false;
         self.output = None;
+        self.output_is_dir = false;
         self.retry = None;
         Ok(())
     }
     pub(super) fn finish(&mut self, r: Request) -> Result<()> {
         if let Some(out) = r.output {
             if r.args[0] == "campaign" {
+                self.output_is_dir = out.is_dir();
                 self.output = Some(out);
                 self.panel = Panel::Moments;
                 self.message = format!(
@@ -263,6 +341,7 @@ impl Studio {
                 );
                 return Ok(());
             }
+            self.output_is_dir = out.is_dir();
             self.output = Some(out);
             self.panel = Panel::Moments;
             self.message = format!(
@@ -307,9 +386,26 @@ impl Studio {
         Ok(())
     }
     fn save(&mut self, p: Value, action: &str) -> Result<()> {
-        let mut r = self.request("direct", action.into());
-        r.edit = Some(p);
-        self.start(r)
+        ensure!(!self.busy(), "Already working");
+        let file = self.file.clone();
+        let rev = self.rev.clone();
+        let json_str = serde_json::to_string(&p)?;
+        let title = action.to_string();
+        self.reopen = false;
+        self.repair = None;
+        self.failed = false;
+        self.output = None;
+        self.output_is_dir = false;
+        self.retry = None;
+        self.message = title.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = botcut_engine::fast_inline_edit(&file, &rev, &json_str)
+                .map_err(|e| anyhow::anyhow!(e));
+            let _ = tx.send(res);
+        });
+        self.fast_edit = Some((title, false, rx));
+        Ok(())
     }
     fn edit(&mut self, op: &str, i: usize) -> Result<()> {
         let mut p = snapshot(&self.p);
@@ -557,7 +653,7 @@ impl Studio {
                 self.send(Control::Mute(self.muted))
             }
             A::Caption => self.caption = !self.caption,
-            A::Guides => self.guides = !self.guides,
+            A::Guides => self.guides = (self.guides + 1) % 4,
             A::Focus => {
                 if !self.p.is_null() {
                     self.mode = (self.mode + 1) % 3
@@ -750,10 +846,16 @@ impl Studio {
                         },
                     ]);
                 }
-                for k in ["voice", "caption-style", "terms", "accent"] {
+                for (k, flag) in [
+                    ("voice", "--voice"),
+                    ("caption-style", "--caption-style"),
+                    ("terms", "--terms"),
+                    ("accent", "--accent"),
+                    ("headline", "--headline"),
+                    ("brand_name", "--brand"),
+                ] {
                     if base[k] != self.draft[k] {
-                        r.args
-                            .extend([format!("--{k}"), txt(&self.draft[k]).into()]);
+                        r.args.extend([flag.into(), txt(&self.draft[k]).into()]);
                         base[k] = self.draft[k].clone();
                         changed = true;
                     }
@@ -810,8 +912,14 @@ mod tests {
     };
     use anyhow::Context as _;
     fn wait(s: &mut Studio) -> Result<()> {
-        let mut job = s.job.take().context("No job started")?;
         let deadline = Instant::now() + Duration::from_secs(100);
+        if let Some((title, is_switch, rx)) = s.fast_edit.take() {
+            let res = rx
+                .recv_timeout(Duration::from_secs(100))
+                .context("Fast edit timed out")?;
+            return s.finish_fast_edit(title, is_switch, res);
+        }
+        let mut job = s.job.take().context("No job started")?;
         loop {
             if let Some(r) = job.poll() {
                 r?;

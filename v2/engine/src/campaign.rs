@@ -189,29 +189,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let mut width = 0;
         for word in title.split_whitespace() {
             let n = word.chars().count();
-            if width > 0 {
-                if width + n + 1 > 18 {
-                    lines.push('\n');
-                    width = 0
-                } else {
-                    lines.push(' ');
-                    width += 1
-                }
-            }
-            for c in word.chars() {
-                if width == 18 {
-                    lines.push('\n');
-                    width = 0
-                }
-                lines.push(c);
+            if width > 0 && width + n + 1 > 22 {
+                lines.push('\n');
+                width = 0;
+            } else if width > 0 {
+                lines.push(' ');
                 width += 1;
             }
+            lines.push_str(word);
+            width += n;
         }
         write("title.txt", lines)?;
         for (j, (name, size)) in [
-            ("wide", (1280, 720)),
+            ("wide", (1920, 1080)),
             ("square", (1080, 1080)),
-            ("vertical", (720, 1280)),
+            ("vertical", (1080, 1920)),
         ]
         .into_iter()
         .enumerate()
@@ -229,6 +221,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 has("--captions"),
                 false,
                 Some(size),
+                j == 0,
             )?;
             events::stage("Preparing thumbnail and title card");
             images(&dir, name, actual, &p.story.accent)?;

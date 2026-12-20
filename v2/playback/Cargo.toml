@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+botcut-engine = { path = "../engine" }
 gpui = { package = "gpui-ce", version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
 gpui_platform = { package = "gpui_ce_platform", version = "0.3.0", features = ["wayland", "x11"] }
 gstreamer = "0.24"
@@ -16,6 +17,11 @@ serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
 libc = "0.2"
+
+[profile.release]
+opt-level = 3
+codegen-units = 4
+lto = "thin"
 
 [profile.dev]
 debug = 0

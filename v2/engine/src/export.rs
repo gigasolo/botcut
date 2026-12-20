@@ -114,60 +114,224 @@ fn format_ass_time(secs: f64) -> String {
     format!("{}:{:02}:{:05.2}", h, m, sec)
 }
 
+fn editorial_font() -> &'static str {
+    static FONT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        if let Ok(out) = Command::new("fc-list").args([":", "family"]).output() {
+            let list = String::from_utf8_lossy(&out.stdout);
+            for candidate in [
+                "Inter",
+                "IBM Plex Sans",
+                "Adwaita Sans",
+                "Liberation Sans",
+                "Noto Sans",
+            ] {
+                if list.lines().any(|line| {
+                    line.split(',')
+                        .any(|part| part.trim().eq_ignore_ascii_case(candidate))
+                }) {
+                    return candidate.to_string();
+                }
+            }
+        }
+        "DejaVu Sans".to_string()
+    })
+}
+
+fn ass_escape(s: &str) -> String {
+    s.replace(['{', '}', '\\', '\n', '\r'], " ")
+}
+
 /// Build an ASS subtitle script for a single video span, with times relative to `span_t_start`.
+/// Supports:
+/// - Clean editorial typography (Inter / IBM Plex Sans)
+/// - Format-aware safe margins (16% vertical for 9:16 social, 10% square, 6.5% landscape)
+/// - Real karaoke phrase highlighting in `"words"` mode (active word highlighted inside its phrase)
+/// - Optional Swiss top editorial headline/brand bar (`story.headline` / `story.brand_name`)
 fn build_segment_ass(
     project: &Project,
     span_t_start: f64,
     span_t_end: f64,
     width: u32,
     height: u32,
+    burn_captions: bool,
 ) -> Option<String> {
+    let font = editorial_font();
+    let is_vertical = height > width;
+    let is_square = height == width;
     let height_for_text = height.min(width * 5 / 4);
     let bold = matches!(project.story.caption_style.as_str(), "bold" | "words");
-    let (color, border) = if bold { ("00D5FF", 3) } else { ("FFFFFF", 1) };
-    let color = match project.story.accent.as_str() {
+    let accent_bgr = match project.story.accent.as_str() {
         "mint" => "B4F58A",
         "sky" => "FFE38D",
         "gold" => "00D5FF",
-        _ => color,
+        _ => {
+            if bold {
+                "00D5FF"
+            } else {
+                "FFFFFF"
+            }
+        }
     };
-    let font_size = ((height_for_text as f64) * if bold { 0.059 } else { 0.048 }).round() as u32;
-    let margin_v = ((height as f64) * 0.075).round() as u32;
+    let primary_bgr = if project.story.caption_style == "words" {
+        "FFFFFF"
+    } else {
+        accent_bgr
+    };
+    let font_size = ((height_for_text as f64) * if bold { 0.052 } else { 0.044 }).round() as u32;
+    let margin_lr = ((width as f64) * 0.06).round() as u32;
+    let margin_v = if is_vertical {
+        ((height as f64) * 0.16).round() as u32
+    } else if is_square {
+        ((height as f64) * 0.10).round() as u32
+    } else if !project.story.headline.is_empty() || !project.story.brand_name.is_empty() {
+        ((height as f64) * 0.032).round() as u32
+    } else {
+        ((height as f64) * 0.065).round() as u32
+    };
     let span_dur = (span_t_end - span_t_start).max(0.05);
 
     let mut events = String::new();
 
-    let cues = if project.story.caption_style == "words" {
-        &project.story.word_cues
-    } else {
-        &project.story.cues
-    };
-    for cue in cues {
-        if cue.start >= span_t_end || cue.end <= span_t_start {
-            continue;
-        }
-        let start = (cue.start - span_t_start).clamp(0., span_dur);
-        let end = (cue.end - span_t_start).clamp(0., span_dur);
-        let text = cue.text.replace(['{', '}', '\\', '\n', '\r'], " ");
-        if end > start {
+    // Optional clean Swiss top headline / brand bar across the video (matches reference framing)
+    let has_header =
+        !project.story.headline.trim().is_empty() || !project.story.brand_name.trim().is_empty();
+    let bar_h = ((height as f64) * 0.068).round() as u32;
+    let header_font_size = ((bar_h as f64) * 0.48).round().max(18.0) as u32;
+    if has_header {
+        let fade_tag = if span_t_start < 0.05 { "{\\fad(220,0)}" } else { "" };
+        // Matte dark top strip (100% opaque so source chrome never ghosts through)
+        events.push_str(&format!(
+            "Dialogue: 1,{},{},HeaderBg,,0,0,0,,{{\\an7\\pos(0,0)\\p1\\c&H0D0D0F&\\alpha&H00&\\bord0\\shad0}}m 0 0 l {width} 0 l {width} {bar_h} l 0 {bar_h}{{\\p0}}\n",
+            format_ass_time(0.0),
+            format_ass_time(span_dur)
+        ));
+        let brand = ass_escape(project.story.brand_name.trim());
+        let headline = ass_escape(project.story.headline.trim());
+        let ty = bar_h / 2;
+        if !brand.is_empty() {
             events.push_str(&format!(
-                "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
-                format_ass_time(start),
-                format_ass_time(end),
-                text
+                "Dialogue: 2,{},{},Header,,0,0,0,,{fade_tag}{{\\an4\\pos({},{ty})\\b1\\c&HFFFFFF&}}{brand}\n",
+                format_ass_time(0.0),
+                format_ass_time(span_dur),
+                margin_lr / 2
+            ));
+        }
+        if !headline.is_empty() {
+            let align = if brand.is_empty() {
+                format!("{{\\an5\\pos({},{ty})}}", width / 2)
+            } else {
+                format!("{{\\an6\\pos({},{ty})}}", width.saturating_sub(margin_lr / 2))
+            };
+            events.push_str(&format!(
+                "Dialogue: 2,{},{},Header,,0,0,0,,{fade_tag}{align}{{\\b0\\c&HE8E8EC&}}{headline}\n",
+                format_ass_time(0.0),
+                format_ass_time(span_dur)
             ));
         }
     }
+
+    if burn_captions {
+        // When a studio frame header is present on landscape screen demos, add a clean matte bottom
+        // caption strip so captions sit below app toolbars instead of colliding with UI buttons.
+        if has_header && !is_vertical && !is_square {
+            let cap_h = ((height as f64) * 0.095).round() as u32;
+            let cap_y = height.saturating_sub(cap_h);
+            events.push_str(&format!(
+                "Dialogue: 1,{},{},HeaderBg,,0,0,0,,{{\\an7\\pos(0,{cap_y})\\p1\\c&H0D0D0F&\\alpha&H00&\\bord0\\shad0}}m 0 0 l {width} 0 l {width} {cap_h} l 0 {cap_h}{{\\p0}}\n",
+                format_ass_time(0.0),
+                format_ass_time(span_dur)
+            ));
+        }
+
+        if project.story.caption_style == "words" && !project.story.word_cues.is_empty() {
+            // Karaoke-style active-word highlight inside complete readable phrases!
+            for cue in &project.story.cues {
+                if cue.start >= span_t_end || cue.end <= span_t_start {
+                    continue;
+                }
+                let phrase_words: Vec<&str> = cue.text.split_whitespace().collect();
+                let matching: Vec<_> = project
+                    .story
+                    .word_cues
+                    .iter()
+                    .filter(|w| w.start >= cue.start - 0.05 && w.end <= cue.end + 0.05)
+                    .collect();
+                if matching.len() == phrase_words.len() && !matching.is_empty() {
+                    for (active_idx, w) in matching.iter().enumerate() {
+                        let ws = (w.start - span_t_start).clamp(0.0, span_dur);
+                        let next_s = matching
+                            .get(active_idx + 1)
+                            .map(|nw| (nw.start - span_t_start).clamp(0.0, span_dur))
+                            .unwrap_or_else(|| (cue.end - span_t_start).clamp(0.0, span_dur));
+                        let we = next_s.max((w.end - span_t_start).clamp(0.0, span_dur));
+                        if we <= ws {
+                            continue;
+                        }
+                        let mut rendered = String::new();
+                        for (wi, token) in phrase_words.iter().enumerate() {
+                            if wi > 0 {
+                                rendered.push(' ');
+                            }
+                            let esc = ass_escape(token);
+                            if wi == active_idx {
+                                rendered.push_str(&format!(
+                                    "{{\\c&H00{accent_bgr}&\\fscx106\\fscy106}}{esc}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}"
+                                ));
+                            } else {
+                                rendered.push_str(&esc);
+                            }
+                        }
+                        events.push_str(&format!(
+                            "Dialogue: 3,{},{},Default,,0,0,0,,{}\n",
+                            format_ass_time(ws),
+                            format_ass_time(we),
+                            rendered
+                        ));
+                    }
+                    continue;
+                }
+                let start = (cue.start - span_t_start).clamp(0., span_dur);
+                let end = (cue.end - span_t_start).clamp(0., span_dur);
+                if end > start {
+                    events.push_str(&format!(
+                        "Dialogue: 3,{},{},Default,,0,0,0,,{}\n",
+                        format_ass_time(start),
+                        format_ass_time(end),
+                        ass_escape(&cue.text)
+                    ));
+                }
+            }
+        } else {
+            for cue in &project.story.cues {
+                if cue.start >= span_t_end || cue.end <= span_t_start {
+                    continue;
+                }
+                let start = (cue.start - span_t_start).clamp(0., span_dur);
+                let end = (cue.end - span_t_start).clamp(0., span_dur);
+                if end > start {
+                    events.push_str(&format!(
+                        "Dialogue: 3,{},{},Default,,0,0,0,,{}\n",
+                        format_ass_time(start),
+                        format_ass_time(end),
+                        ass_escape(&cue.text)
+                    ));
+                }
+            }
+        }
+    }
+
     if events.is_empty() {
         return None;
     }
 
     Some(format!(
-        "[Script Info]\nScriptType: v4.00+\nPlayResX: {}\nPlayResY: {}\nWrapStyle: 0\n\n\
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: {width}\nPlayResY: {height}\nWrapStyle: 2\n\n\
          [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
-         Style: Default,DejaVu Sans,{},&H00{color},&H0000FFFF,&H00101010,&H80000000,1,0,0,0,100,100,0,0,{border},3,1,2,40,40,{},1\n\n\
-         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n{}",
-        width, height, font_size, margin_v, events
+         Style: Default,{font},{font_size},&H00{primary_bgr},&H00{accent_bgr},&H00121214,&H70000000,1,0,0,0,100,100,0,0,1,2.4,1.2,2,{margin_lr},{margin_lr},{margin_v},1\n\
+         Style: Header,{font},{header_font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1\n\
+         Style: HeaderBg,{font},20,&H00000000,&H00000000,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n{events}"
     ))
 }
 
@@ -225,8 +389,17 @@ fn build_video_jobs(
         let span_t_start = seg.timeline_start;
         let span_t_end = seg.timeline_end;
 
-        let ass_content = if burn_captions {
-            build_segment_ass(project, span_t_start, span_t_end, target_w, target_h)
+        let has_header = !project.story.headline.trim().is_empty()
+            || !project.story.brand_name.trim().is_empty();
+        let ass_content = if burn_captions || has_header {
+            build_segment_ass(
+                project,
+                span_t_start,
+                span_t_end,
+                target_w,
+                target_h,
+                burn_captions,
+            )
         } else {
             None
         };
@@ -278,13 +451,17 @@ fn build_video_jobs(
         let fade = project.story.screen.fade && idx > 0 && v_dur >= 1.;
         let black = project.story.screen.black && v_dur >= 0.5;
         let hold = crate::joins::name(project, idx)?;
-        // One stable anchor per shot. Avoid changing the outgoing hold geometry.
+        // Reframe vertical & square outputs around tracked speaker eye or focused UI region
+        // instead of letterboxing 16:9 inside black bars (while keeping masked or static full-screen
+        // UI uncropped when no focal anchor exists).
+        let has_focal_anchor = seg.zoom > 1.001
+            || (seg.eye_x - 0.5).abs() > 0.02
+            || (seg.eye_y - 0.5).abs() > 0.02;
         let reframe = campaign
             && target_h >= target_w
             && !project.story.screen.dissolve
             && !project.story.screen.redact
-            && seg.zoom > 1.001
-            && project.story.screen.frame;
+            && (has_focal_anchor || project.story.screen.frame);
         if hold.as_ref() != project.story.screen.holds.get(&seg.id) {
             return Err("Rebuild this dissolve before exporting.".into());
         }
@@ -292,7 +469,11 @@ fn build_video_jobs(
         let seg_hash = format!(
             "{:x}",
             Sha256::digest(
-                format!("screen-v5|{reframe}|{key}|{masks:?}|{fade}|{black}|{hold:?}").as_bytes()
+                format!(
+                    "screen-v6|{reframe}|{key}|{masks:?}|{fade}|{black}|{hold:?}|{}|{}",
+                    project.story.headline, project.story.brand_name
+                )
+                .as_bytes()
             )
         );
         let out_seg = render_dir.join(format!("span_{}.mp4", seg_hash));
@@ -526,7 +707,7 @@ pub fn export_project(
     burn_captions: bool,
     replace: bool,
 ) -> Result<(), String> {
-    render(project, cache_dir, out_mp4, burn_captions, replace, None)
+    render(project, cache_dir, out_mp4, burn_captions, replace, None, true)
 }
 
 pub(super) fn render(
@@ -536,6 +717,7 @@ pub(super) fn render(
     burn_captions: bool,
     replace: bool,
     geometry: Option<(u32, u32)>,
+    run_audio_report: bool,
 ) -> Result<(), String> {
     if project.timeline.is_empty() {
         return Err("Timeline is empty — nothing to export.".to_string());
@@ -567,15 +749,20 @@ pub(super) fn render(
     let render_dir = cache_dir.join("render");
     fs::create_dir_all(&render_dir).map_err(|e| format!("Failed to create render dir: {}", e))?;
 
-    let mastered_wav = if geometry.is_some() {
+    let expected_preview = crate::story::preview_audio_path(project, cache_dir).ok();
+    let mastered_wav = if geometry.is_some() && Path::new(&project.preview_audio).is_file() {
         // Freshly prepared by the campaign worker under the same project lock.
         PathBuf::from(&project.preview_audio)
+    } else if let Some(ref cached) = expected_preview.filter(|p| p.is_file()) {
+        // Reuse the verified content-addressed mastered WAV already built for preview.
+        eprintln!("[export] Reusing verified mastered audio cache...");
+        cached.clone()
     } else {
         // 1. Pure-Rust 32-bit float audio mix
         crate::events::stage("Mixing audio");
         eprintln!("[export] Mixing 32-bit float audio timeline...");
         let mixed_wav = render_dir.join("mixed.wav");
-        dsp::mix_timeline(project, &cache_dir, &mixed_wav)?;
+        dsp::mix_timeline(project, cache_dir, &mixed_wav)?;
 
         // 2. Two-pass EBU R128 loudnorm + voice polish
         crate::events::stage("Balancing speech");
@@ -630,9 +817,9 @@ pub(super) fn render(
     if jobs.is_empty() {
         return Err("No complete frames selected".into());
     }
-    let max_workers = if main_clip.width > 2400 {
-        1
-    } else if use_vaapi {
+    let max_workers = if use_vaapi {
+        2
+    } else if target_w > 2400 {
         2
     } else {
         4
@@ -806,13 +993,15 @@ pub(super) fn render(
     {
         return Err(format!("Export verification failed. Expected {expected:.3}s, got {:.3}s video and {:.3}s audio.",probe.duration,probe.audio_duration.unwrap_or_default()));
     }
-    crate::storage::check_sources(&mut project.clone())?;
-    crate::events::stage("Measuring encoded audio");
-    let audit = audio_report(staged.path())?;
-    eprintln!("[export] {audit}");
-    crate::events::emit("audio_report", &audit, 0, 0);
+    crate::storage::verify_sources(project)?;
+    if run_audio_report {
+        crate::events::stage("Measuring encoded audio");
+        let audit = audio_report(staged.path())?;
+        eprintln!("[export] {audit}");
+        crate::events::emit("audio_report", &audit, 0, 0);
+    }
     staged.as_file().sync_all().map_err(|e| e.to_string())?;
-    crate::storage::check_sources(&mut project.clone())?;
+    crate::storage::verify_sources(project)?;
     if geometry.is_none() {
         crate::events::publish("Saving MP4")?;
     }

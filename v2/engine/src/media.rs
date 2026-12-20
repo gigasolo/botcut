@@ -296,9 +296,16 @@ pub fn slice_broll(
     let mut cuts = vec![0.0f64];
 
     if let Ok(out) = Command::new("ffmpeg")
-        .args(["-hide_banner", "-i"])
+        .args(["-hide_banner", "-threads", "4", "-i"])
         .arg(src)
-        .args(["-vf", "select='gt(scene,0.3)',showinfo", "-f", "null", "-"])
+        .args([
+            "-an",
+            "-vf",
+            "fps=5,scale=320:-2:flags=fast_bilinear,select='gt(scene,0.3)',showinfo",
+            "-f",
+            "null",
+            "-",
+        ])
         .output()
     {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -345,22 +352,53 @@ pub fn slice_broll(
         spans.push((0.0, clip.duration.min(4.5)));
     }
 
-    let mut beats = Vec::with_capacity(spans.len());
-    for (i, (s, e)) in spans.into_iter().enumerate() {
-        let id = start_beat_id + i;
-        let mid = (s + e) * 0.5;
-        let thumb_path = cache_dir.join(format!("broll_{}.jpg", id));
-        extract_thumb(src, mid, &thumb_path);
-        let sharpness = measure_frame_sharpness(src, mid);
-        beats.push(BrollBeat {
-            id,
-            clip_id: clip.id,
-            start: s,
-            end: e,
-            sharpness,
-            thumb: thumb_path.to_string_lossy().to_string(),
-        });
+    let total = spans.len();
+    let results: std::sync::Arc<std::sync::Mutex<Vec<Option<BrollBeat>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(vec![None; total]));
+    let work: std::sync::Arc<std::sync::Mutex<Vec<(usize, f64, f64)>>> = std::sync::Arc::new(
+        std::sync::Mutex::new(
+            spans
+                .into_iter()
+                .enumerate()
+                .map(|(i, (s, e))| (i, s, e))
+                .collect(),
+        ),
+    );
+    let workers = 4.min(total.max(1));
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let q = work.clone();
+        let out = results.clone();
+        let src_p = src.to_path_buf();
+        let cache_p = cache_dir.to_path_buf();
+        let clip_id = clip.id;
+        handles.push(std::thread::spawn(move || loop {
+            let item = q.lock().unwrap().pop();
+            let Some((i, s, e)) = item else { break };
+            let id = start_beat_id + i;
+            let mid = (s + e) * 0.5;
+            let thumb_path = cache_p.join(format!("broll_{}.jpg", id));
+            extract_thumb(&src_p, mid, &thumb_path);
+            let sharpness = measure_frame_sharpness(&src_p, mid);
+            out.lock().unwrap()[i] = Some(BrollBeat {
+                id,
+                clip_id,
+                start: s,
+                end: e,
+                sharpness,
+                thumb: thumb_path.to_string_lossy().to_string(),
+            });
+        }));
     }
+    for h in handles {
+        let _ = h.join();
+    }
+    let beats: Vec<BrollBeat> = results
+        .lock()
+        .unwrap()
+        .drain(..)
+        .flatten()
+        .collect();
 
     Ok(beats)
 }

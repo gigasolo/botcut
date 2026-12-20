@@ -2,6 +2,13 @@
 
 User-facing changes in this fork. Dates are the days the work landed on `master`.
 
+## 2026-12-19 · Phase 14 · Editorial intelligence
+
+- Create New Cut in Demo and Update now favors openings that match the brief and connects them to a nearby demonstration or result. BotCut skips common production directions and downranks greetings and sign-offs.
+- Longer cuts with no specific brief favor passages with enough usable speech to explain the action. Short pauses and qualifying statements stay with the claim, even when keeping a condition takes the cut over its target.
+- BotCut favors a complete, clean retake over a later stumble and distinguishes changes in prices, decimals and percentages. Cleanup keeps its existing rules.
+- Integrated the earlier Qt and CLI improvements from PR #14 into the shared history.
+
 ## 2026-12-18 · Phase 13 · Preferences and background drafts
 
 - Rate cut styles locally and reuse named presets. Apply product capitalization and high-contrast colors to a new cut.

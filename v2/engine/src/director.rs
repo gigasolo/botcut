@@ -333,23 +333,46 @@ fn deterministic_retakes(project: &mut Project) -> Vec<bool> {
     }
 
     let mut visited = vec![false; n];
+    let editorial = matches!(project.story.mode.as_str(), "demo" | "update");
+    let protected = |i: usize| {
+        let l = &project.lines[i];
+        project.story.pinned.contains(&l.id)
+            || l.broll_beat_id >= 0
+            || project
+                .lines
+                .get(i + 1)
+                .is_some_and(|n| n.clip_id == l.clip_id && crate::story::qualifies(&n.text))
+    };
+    let guarded: Vec<bool> = (0..n).map(|i| editorial && protected(i)).collect();
     let mut next_group = 1i64;
 
     for i in 0..n {
-        if visited[i] || !project.lines[i].keep {
+        if visited[i] || guarded[i] || !project.lines[i].keep {
             continue;
         }
         let mut group = vec![i];
         visited[i] = true;
 
         for j in (i + 1)..n.min(i + 7) {
-            if visited[j] || !project.lines[j].keep {
+            if visited[j] || guarded[j] || !project.lines[j].keep {
                 continue;
             }
             if project.lines[j].clip_id != project.lines[i].clip_id {
                 continue;
             }
             let time_dist = (project.lines[j].start - project.lines[i].end).abs();
+            // The normalizer drops punctuation. Preserve prices, decimal
+            // points, percentages and signs when comparing product claims.
+            let quantities = |s: &str| {
+                s.split_whitespace()
+                    .filter(|w| w.chars().any(|c| c.is_numeric()))
+                    .map(|w| w.trim_end_matches([',', '.', '!', '?']).to_owned())
+                    .collect::<Vec<_>>()
+            };
+            if editorial && quantities(&project.lines[i].text) != quantities(&project.lines[j].text)
+            {
+                continue;
+            }
             if time_dist <= 25.0 && same_take(&project.lines[i].text, &project.lines[j].text) {
                 group.push(j);
                 visited[j] = true;
@@ -381,7 +404,17 @@ fn deterministic_retakes(project: &mut Project) -> Vec<bool> {
                 let filler_penalty = count_line_fillers(l) as f64 * 2.0;
                 // Strong preference for later takes (people usually nail the final attempt)
                 let recency_bonus = pos as f64 * 1.8;
-                let score = completeness + sentence_bonus + recency_bonus - filler_penalty;
+                let score = if editorial {
+                    // Completion and clean delivery beat an arbitrary number of retries.
+                    let natural = if (90.0..=210.0).contains(&l.wpm) {
+                        0.25
+                    } else {
+                        0.
+                    };
+                    sentence_bonus * 4.0 - filler_penalty + natural + pos as f64 * 0.01
+                } else {
+                    completeness + sentence_bonus + recency_bonus - filler_penalty
+                };
                 if score > best_score {
                     best_score = score;
                     best_pos = pos;
@@ -418,6 +451,10 @@ fn transcript_hash(project: &Project) -> String {
             h = h.wrapping_mul(0x100000001b3);
         }
     };
+    if project.story.mode != "cleanup" {
+        mix(b"editorial-14");
+        mix(project.story.strategy.as_bytes());
+    }
     mix(project.prompt.as_bytes());
     mix(project.story.mode.as_bytes());
     mix(project.story.brief.as_bytes());
@@ -901,8 +938,15 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
                     let cooldown_ok =
                         since_last_cut >= profile.min_cut_gap || gap >= profile.always_cut;
 
-                    let should_cut_pause = (gap >= profile.always_cut
-                        || (gap > threshold && savings >= profile.min_savings))
+                    // Keep a short delivery pause inside a thought or before
+                    // its qualification. Explicit cuts and Tight still win.
+                    let natural_pause = matches!(project.story.mode.as_str(), "demo" | "update")
+                        && project.dials.edit_mode != "tight"
+                        && gap <= 1.0
+                        && (!prev_ended_sentence || crate::story::qualifies(&line.text));
+                    let should_cut_pause = !natural_pause
+                        && (gap >= profile.always_cut
+                            || (gap > threshold && savings >= profile.min_savings))
                         && cooldown_ok;
 
                     if had_dropped_between
@@ -1509,6 +1553,136 @@ mod tests {
         assert!(p.story.cues.iter().all(|c| !c.text.contains("Remove")));
     }
 
+    fn editorial_project(rows: &[&str]) -> Project {
+        let mut p = Project::default();
+        p.clips.push(base_clip());
+        p.story.mode = "demo".into();
+        p.story.limit = 15;
+        p.lines = rows
+            .iter()
+            .enumerate()
+            .map(|(i, t)| make_line(i, i as f64 * 2., i as f64 * 2. + 1.8, t))
+            .collect();
+        p
+    }
+    fn retained(p: &Project) -> Vec<usize> {
+        p.lines.iter().filter(|l| l.keep).map(|l| l.id).collect()
+    }
+
+    #[test]
+    fn long_demo_prefers_a_passage_to_an_isolated_action() {
+        let mut p = editorial_project(&[
+            "Click here to export the report.",
+            "Open the dashboard.",
+            "Choose the current month.",
+            "Pick a region.",
+            "Select the currency.",
+            "Review the totals.",
+            "Download the spreadsheet.",
+        ]);
+        p.story.limit = 45;
+        p.story.changes.insert(0, vec![0.1, 0.2, 0.4, 0.5]);
+        for line in p.lines.iter_mut().skip(1) {
+            *line = make_line(line.id, line.start + 12., line.end + 12., &line.text);
+        }
+        crate::story::select(&mut p).unwrap();
+        assert_eq!(retained(&p), vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn brief_leads_to_action_and_related_payoff() {
+        let mut p = editorial_project(&[
+            "Welcome back to the report demo.",
+            "And then click export report.",
+            "Click export on the report.",
+            "Off the record the report saves $500.",
+            "Open the theme settings.",
+            "Your report is ready to download.",
+            "Thanks for watching.",
+        ]);
+        p.story.brief = "Export report".into();
+        p.story
+            .changes
+            .insert(0, vec![0.1, 0.2, 0.3, 0.4, 2.2, 2.5, 2.8]);
+        direct_project(&mut p).unwrap();
+        assert_eq!(retained(&p), [2, 5]);
+        assert_eq!(p.timeline[0].line_id, 2);
+        assert!(p.story.cues.iter().all(|c| !c.text.contains("$500")));
+    }
+
+    #[test]
+    fn update_connects_announcement_to_proof_without_menu_detour() {
+        let mut p = editorial_project(&[
+            "Today we shipped report sharing.",
+            "Click the theme settings.",
+            "Select report sharing.",
+            "Report sharing saves a manual step.",
+        ]);
+        p.story.brief = "report sharing".into();
+        p.story.mode = "update".into();
+        direct_project(&mut p).unwrap();
+        assert_eq!(retained(&p), [0, 2, 3]);
+    }
+
+    #[test]
+    fn retakes_keep_different_claims_and_prefer_complete_delivery() {
+        let mut p = editorial_project(&[
+            "The price is $1.50 today.",
+            "The price is $150 today.",
+            "You can export this report.",
+            "You cannot export this report.",
+            "Choose export in the menu.",
+            "Um choose export in the menu",
+            "Um choose export in the menu",
+            "Um choose export in the menu",
+            "You can export this report.",
+            "Only on the paid plan.",
+        ]);
+        deterministic_retakes(&mut p);
+        assert_eq!(retained(&p), [0, 1, 2, 3, 4, 8, 9]);
+    }
+
+    #[test]
+    fn pinned_claim_finishes_even_over_target() {
+        let mut p = editorial_project(&[
+            "Select a template to",
+            "generate a report.",
+            "Only for paid accounts.",
+            "Thanks for watching.",
+        ]);
+        p.story.limit = 3;
+        p.story.pinned = vec![0];
+        direct_project(&mut p).unwrap();
+        assert_eq!(retained(&p), [0, 1, 2]);
+        assert!(p.timeline.last().unwrap().timeline_end > 3.);
+    }
+
+    #[test]
+    fn preserve_qualification_pause_and_skip_unrelated_claims() {
+        let mut p = editorial_project(&["Click export on the report.", "Only for paid accounts."]);
+        p.lines[1] = make_line(1, 2.72, 5., "Only for paid accounts.");
+        p.dials.edit_mode = "light".into();
+        direct_project(&mut p).unwrap();
+        assert_eq!(p.timeline.len(), 1);
+        let mut q = editorial_project(&[
+            "Click export on the report.",
+            "Payroll saves hours every week.",
+        ]);
+        direct_project(&mut q).unwrap();
+        assert_eq!(retained(&q), [0]);
+    }
+
+    #[test]
+    fn cleanup_does_not_apply_editorial_filters() {
+        let mut p = editorial_project(&[
+            "Welcome back to the demo.",
+            "Click the share button.",
+            "Thanks for watching.",
+        ]);
+        p.story.mode = "cleanup".into();
+        direct_project(&mut p).unwrap();
+        assert_eq!(retained(&p), [0, 1, 2]);
+    }
     #[test]
     fn longer_brief_grows_a_passage_around_the_action() {
         let mut p = Project::default();

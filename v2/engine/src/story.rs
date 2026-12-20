@@ -124,7 +124,7 @@ pub fn silent_lines(p: &mut Project, c: &Clip) {
 // retaining frame pixels. Keep a compact event list for local revisions.
 pub use crate::evidence::index;
 
-fn qualifies(t: &str) -> bool {
+pub(crate) fn qualifies(t: &str) -> bool {
     let text = t.trim_start().to_lowercase();
     [
         "only if",
@@ -300,6 +300,135 @@ fn benefit(text: &str) -> bool {
     .iter()
     .any(|s| text.contains(s))
 }
+// These are production directions, not a general filter for sensitive data.
+fn aside(text: &str) -> bool {
+    let t = text.trim_start().to_lowercase();
+    [
+        "off the record",
+        "cut this out",
+        "don't include this",
+        "do not include this",
+        "let me start over",
+        "can we cut that",
+        "is this recording",
+        "testing the mic",
+        "sorry, let me try again",
+        "ignore this take",
+        "this is confidential",
+    ]
+    .iter()
+    .any(|s| t.starts_with(s))
+}
+fn housekeeping(t: &str) -> bool {
+    [
+        "welcome back",
+        "hey everybody",
+        "hey guys",
+        "hello everyone",
+        "thanks for watching",
+        "thank you for watching",
+        "like and subscribe",
+        "please subscribe",
+        "that's all for today",
+    ]
+    .iter()
+    .any(|s| t.trim_start().starts_with(s))
+}
+fn dependent(t: &str) -> bool {
+    [
+        "and then ",
+        "as i said",
+        "as you saw",
+        "as mentioned",
+        "like i said",
+        "which means ",
+        "because of that",
+        "so that's why",
+        "and that's how",
+    ]
+    .iter()
+    .any(|s| t.trim_start().starts_with(s))
+}
+
+// Keep the payoff close to its evidence. Distant results must share subject
+// matter with the opening. Look only within the next eight source lines.
+fn payoff(p: &Project, i: usize, goal: &HashSet<String>, room: f64) -> Option<usize> {
+    let a = &p.lines[i];
+    let topic = tokens(&a.text);
+    let mut best = None;
+    for j in i + 1..p.lines.len().min(i + 9) {
+        let b = &p.lines[j];
+        if b.clip_id != a.clip_id || b.start - a.end > 25. {
+            break;
+        }
+        if !b.keep || b.start < a.end || b.end - b.start + 0.4 > room {
+            continue;
+        }
+        let t = b.text.to_lowercase();
+        if aside(&t) || housekeeping(&t) || tentative(&t) || qualifies(&t) {
+            continue;
+        }
+        if p.story.silent.contains(&b.clip_id) && j == i + 1 {
+            return Some(j);
+        }
+        if !result(&t)
+            && !(p.story.strategy == "benefit"
+                && action(&t)
+                && (hits(p, b) > 0 || interactions(p, b) > 0))
+        {
+            continue;
+        }
+        let words = tokens(&t);
+        let shared = words.intersection(&topic).count();
+        let relevant = words.intersection(goal).count();
+        if shared + relevant == 0 {
+            // A nearby pronoun can refer back to the demonstration.
+            // Mere adjacency is insufficient for an unrelated named result.
+            let refers_back = [
+                "this ",
+                "that ",
+                "it ",
+                "so you ",
+                "now you ",
+                "the result ",
+                "which ",
+            ]
+            .iter()
+            .any(|s| t.trim_start().starts_with(s));
+            if j != i + 1 || b.start - a.end > 2. || !refers_back {
+                continue;
+            }
+        }
+        let rank = (shared + relevant, shared, std::cmp::Reverse(j));
+        if best.is_none_or(|(score, _)| rank > score) {
+            best = Some((rank, j))
+        }
+    }
+    best.map(|(_, j)| j)
+}
+
+// A row boundary is not necessarily a spoken boundary. Budget a short
+// continuation as a unit. Long unpunctuated recordings still use the cap.
+fn sentence_end(lines: &[Line], i: usize) -> Option<usize> {
+    let a = &lines[i];
+    for j in i..lines.len().min(i + 8) {
+        let l = &lines[j];
+        if !l.keep
+            || l.clip_id != a.clip_id
+            || (j > i
+                && (l.start - lines[j - 1].end > 0.85
+                    || aside(&l.text)
+                    || tentative(&l.text.to_lowercase())))
+        {
+            break;
+        }
+        if l.words.is_empty() || l.text.trim_end().ends_with(['.', '!', '?']) {
+            return Some(j);
+        }
+    }
+    None
+}
+
 fn score(p: &Project, l: &Line, goal: &HashSet<String>) -> f64 {
     let t = l.text.to_lowercase();
     let words = tokens(&t);
@@ -321,18 +450,6 @@ fn score(p: &Project, l: &Line, goal: &HashSet<String>) -> f64 {
         score += changes * 2.5 - (l.end - l.start - 6.).max(0.) * 0.65;
         if t.ends_with(['.', '?', '!']) {
             score += 1.;
-        }
-        // A concise demonstration with a related use case beats a tour of menus.
-        if changes > 0.
-            && p.lines.iter().any(|next| {
-                next.clip_id == l.clip_id
-                    && next.start >= l.end
-                    && next.start - l.end < 25.
-                    && benefit(&next.text.to_lowercase())
-                    && !tokens(&next.text).is_disjoint(&words)
-            })
-        {
-            score += 2.;
         }
         if action(&t) {
             score += 2.0
@@ -507,6 +624,8 @@ fn extend_passage(p: &Project, anchor: usize, chosen: &mut HashSet<usize>, goal:
         // belongs with an explanation that starts mid-sentence.
         l.clip_id == clip
             && l.keep
+            && !aside(&t)
+            && !housekeeping(&t)
             && (!tentative(&t)
                 || (i < anchor
                     && lines[anchor].text.starts_with(char::is_lowercase)
@@ -618,6 +737,7 @@ pub fn select(p: &mut Project) -> Result<(), String> {
     if p.story.mode == "cleanup" || p.lines.is_empty() {
         return Ok(());
     }
+    crate::events::stage("Matching the opening to supporting footage");
     let goal = tokens(&p.story.brief);
     let mut left = p.story.limit as f64;
     let mut chosen = HashSet::new();
@@ -632,7 +752,10 @@ pub fn select(p: &mut Project) -> Result<(), String> {
         .iter()
         .enumerate()
         .filter(|(_, l)| {
-            l.keep && !p.story.pinned.contains(&l.id) && !tentative(&l.text.to_lowercase())
+            l.keep
+                && !aside(&l.text)
+                && !p.story.pinned.contains(&l.id)
+                && !tentative(&l.text.to_lowercase())
         })
         .collect();
     // A confirmed demonstration stays the opening. Do not spend the
@@ -646,27 +769,68 @@ pub fn select(p: &mut Project) -> Result<(), String> {
         .filter(|(_, l)| l.end - l.start + 0.4 <= left)
         .collect();
     shortlist.retain(|(_, l)| !qualifies(&l.text));
-    // Prefer openings that can finish inside the target when a transcript
-    // provider splits a long run of words into unpunctuated rows.
-    let complete: Vec<_> = shortlist
-        .iter()
-        .copied()
-        .filter(|(i, l)| {
-            l.words.is_empty()
-                || p.lines[*i..]
-                    .iter()
-                    .take_while(|n| {
-                        n.keep && n.clip_id == l.clip_id && n.end - l.start + 0.4 <= left
-                    })
-                    .any(|n| n.text.trim_end().ends_with(['.', '!', '?']))
-        })
-        .collect();
-    if !complete.is_empty() {
-        shortlist = complete
+    // Apply the same eligibility rules before local and remote ranking.
+    let standalone = |i: usize, l: &Line| {
+        let t = l.text.to_lowercase();
+        !housekeeping(&t)
+            && !dependent(&t)
+            && (l.words.is_empty() || i == 0 || {
+                let prev = &p.lines[i - 1];
+                prev.clip_id != l.clip_id
+                    || l.start - prev.end > 0.85
+                    || prev.text.trim_end().ends_with(['.', '!', '?'])
+            })
+    };
+    if shortlist.iter().any(|(i, l)| standalone(*i, l)) {
+        shortlist.retain(|(i, l)| standalone(*i, l))
     }
-    shortlist.sort_by_cached_key(|(_, l)| {
-        std::cmp::Reverse((score(p, l, &goal) * 1000.).round() as i64)
+    let fits = |i: usize, l: &Line| {
+        sentence_end(&p.lines, i).is_some_and(|j| p.lines[j].end - l.start + 0.4 <= left)
+    };
+    shortlist.sort_by_cached_key(|(i, l)| {
+        let mut value = score(p, l, &goal);
+        let t = l.text.to_lowercase();
+        if action(&t) && payoff(p, *i, &goal, left - (l.end - l.start + 0.4)).is_some() {
+            value += if p.story.mode == "demo" { 5. } else { 1. };
+        }
+        if !goal.is_empty() && !tokens(&t).is_disjoint(&goal) {
+            value += 4.
+        }
+        std::cmp::Reverse((value * 1000.).round() as i64)
     });
+    // A standalone sentence can be stranded between unusable takes.
+    // For longer, unconstrained cuts, test how much of the surrounding
+    // explanation actually survives the same boundaries as the final edit.
+    if p.story.limit > 30
+        && goal.is_empty()
+        && chosen.is_empty()
+        && !matches!(p.story.strategy.as_str(), "action" | "benefit")
+    {
+        let passages: Vec<_> = shortlist
+            .iter()
+            .take(24)
+            .copied()
+            .filter(|(i, l)| {
+                if l.words.is_empty() {
+                    return false;
+                }
+                let mut trial = HashSet::from([l.id]);
+                extend_passage(p, *i, &mut trial, &goal);
+                p.lines
+                    .iter()
+                    .filter(|row| trial.contains(&row.id))
+                    .map(|row| row.end - row.start)
+                    .sum::<f64>()
+                    >= 10.
+            })
+            .collect();
+        if !passages.is_empty() {
+            shortlist = passages;
+        }
+    }
+    if shortlist.iter().any(|(i, l)| fits(*i, l)) {
+        shortlist.retain(|(i, l)| fits(*i, l))
+    }
     shortlist.truncate(24);
     let mut support = vec![];
     let primary = if let Some(pin) = anchor_pin {
@@ -702,7 +866,6 @@ pub fn select(p: &mut Project) -> Result<(), String> {
     let mut opening = None;
     if let Some((idx, anchor)) = primary {
         opening = Some(anchor.id);
-        let topic = tokens(&anchor.text);
         if chosen.insert(anchor.id) {
             left -= anchor.end - anchor.start + 0.4;
         }
@@ -710,35 +873,39 @@ pub fn select(p: &mut Project) -> Result<(), String> {
         // not fit, surface the conflict instead of trimming the qualification.
         let mut context = support;
         if context.is_empty() {
-            if let Some(&(i, _)) = candidates
-                .iter()
-                .filter(|(i, l)| {
-                    *i > idx
-                        && l.start >= anchor.end
-                        && l.clip_id == anchor.clip_id
-                        && l.start - anchor.end <= 60.
-                        && l.end - l.start + 0.4 <= left
-                        && (result(&l.text.to_lowercase())
-                            || (p.story.strategy == "benefit"
-                                && action(&l.text.to_lowercase())
-                                && (hits(p, l) > 0 || interactions(p, l) > 0))
-                            || p.story.silent.contains(&l.clip_id) && *i == idx + 1)
-                })
-                .max_by_key(|(_, l)| {
-                    let words = tokens(&l.text);
-                    (
-                        words.intersection(&topic).count() + words.intersection(&goal).count(),
-                        std::cmp::Reverse(l.id),
-                    )
-                })
-            {
-                context.push(i);
+            if let Some(j) = payoff(p, idx, &goal, left) {
+                // Include one intervening demonstration when it proves the
+                // update and leaves room for the outcome.
+                let outcome = &p.lines[j];
+                let mut topic = tokens(&anchor.text);
+                topic.extend(goal.iter().cloned());
+                if !action(&anchor.text.to_lowercase()) {
+                    if let Some(k) = (idx + 1..j).find(|&k| {
+                        let l = &p.lines[k];
+                        let t = l.text.to_lowercase();
+                        l.keep
+                            && !aside(&t)
+                            && !tentative(&t)
+                            && !housekeeping(&t)
+                            && !qualifies(&t)
+                            && action(&t)
+                            && !tokens(&t).is_disjoint(&topic)
+                            && l.end - l.start + outcome.end - outcome.start + 0.8 <= left
+                    }) {
+                        context.push(k)
+                    }
+                }
+                context.push(j);
             }
         }
         for i in std::iter::once(idx).chain(context) {
-            for j in i..p.lines.len().min(i + 4) {
+            for j in i..p.lines.len().min(i + 8) {
                 let l = &p.lines[j];
-                if l.clip_id != anchor.clip_id || !l.keep || tentative(&l.text.to_lowercase()) {
+                if l.clip_id != anchor.clip_id
+                    || !l.keep
+                    || aside(&l.text)
+                    || tentative(&l.text.to_lowercase())
+                {
                     break;
                 }
                 let mut required = false;
@@ -775,11 +942,19 @@ pub fn select(p: &mut Project) -> Result<(), String> {
         if let Some(l) = p
             .lines
             .iter()
-            .filter(|l| l.keep && !tentative(&l.text.to_lowercase()))
-            .min_by(|a, b| (a.end - a.start).total_cmp(&(b.end - b.start)))
+            .filter(|l| l.keep && !aside(&l.text) && !tentative(&l.text.to_lowercase()))
+            .min_by_key(|l| {
+                let t = l.text.to_lowercase();
+                (
+                    housekeeping(&t) || qualifies(&t) || dependent(&t),
+                    ((l.end - l.start) * 1000.).round() as u64,
+                )
+            })
         {
             chosen.insert(l.id);
-        } else if p.lines.iter().any(|l| l.keep) {
+        } else if p.lines.iter().any(|l| l.keep)
+            && !p.lines.iter().any(|l| l.keep && aside(&l.text))
+        {
             // Keep tentative wording intact so the user can review the source.
             return Ok(());
         } else {
@@ -788,8 +963,8 @@ pub fn select(p: &mut Project) -> Result<(), String> {
     }
     // Enforce dependencies after every selection path, including pins,
     // passage extension and over-budget fallback. Never undo a manual cut.
-    // Missing punctuation can span minutes. Only extend an unfinished
-    // sentence through a complete ending that still fits the remaining time.
+    // Short continuations can exceed the target. Longer unpunctuated
+    // passages only expand when the complete ending fits.
     // Explicit conditions always travel with the preceding statement.
     let mut room = p.story.limit as f64
         - p.lines
@@ -804,7 +979,8 @@ pub fn select(p: &mut Project) -> Result<(), String> {
         let Some(next) = p.lines.get(i + 1) else {
             break;
         };
-        if !next.keep || next.clip_id != l.clip_id || chosen.contains(&next.id) {
+        if !next.keep || aside(&next.text) || next.clip_id != l.clip_id || chosen.contains(&next.id)
+        {
             continue;
         }
         if qualifies(&next.text) {
@@ -815,9 +991,18 @@ pub fn select(p: &mut Project) -> Result<(), String> {
         if l.words.is_empty() || l.text.trim_end().ends_with(['.', '!', '?']) {
             continue;
         }
+        if let Some(end) = sentence_end(&p.lines, i) {
+            for extra in &p.lines[i + 1..=end] {
+                if chosen.insert(extra.id) {
+                    room -= extra.end - extra.start;
+                }
+            }
+            continue;
+        }
         for (k, b) in p.lines.iter().enumerate().skip(i + 1) {
             if b.clip_id != l.clip_id
                 || !b.keep
+                || aside(&b.text)
                 || b.start - p.lines[k - 1].end > 0.85
                 || b.end - l.end + 0.4 > room
                 || tentative(&b.text.to_lowercase())

@@ -5,6 +5,7 @@ User-facing changes in this fork. Dates are the days the work landed on `master`
 ## 2026-12-19 · Phase 14 · Editorial intelligence
 
 - Create New Cut in Demo and Update now favors openings that match the brief and connects them to a nearby demonstration or result. BotCut skips common production directions and downranks greetings and sign-offs.
+- Brief matches take priority over unrelated screen activity in local ranking. Sign-offs no longer finish an incomplete sentence, and tentative footage stays available for review when BotCut removes production chatter.
 - Longer cuts with no specific brief favor passages with enough usable speech to explain the action. Short pauses and qualifying statements stay with the claim, even when keeping a condition takes the cut over its target.
 - BotCut favors a complete, clean retake over a later stumble and distinguishes changes in prices, decimals and percentages. Cleanup keeps its existing rules.
 - Integrated the earlier Qt and CLI improvements from PR #14 into the shared history.

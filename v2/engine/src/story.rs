@@ -53,6 +53,8 @@ pub struct Story {
     pub activity: BTreeMap<usize, Vec<[f64; 3]>>,
     pub regions: BTreeMap<usize, Vec<[f64; 5]>>,
     pub vlm_focus: BTreeMap<usize, [f64; 3]>,
+    pub color_filters: BTreeMap<usize, String>,
+    pub eye_tracks: BTreeMap<usize, Vec<[f64; 3]>>,
     pub changes: BTreeMap<usize, Vec<f64>>,
     pub cues: Vec<Cue>,
     pub thumbs: BTreeMap<usize, String>,
@@ -360,6 +362,8 @@ fn dependent(t: &str) -> bool {
         "and we ",
         "and so ",
         "so that ",
+        "so going back",
+        "going back ",
         "but ",
         "as i said",
         "as you saw",
@@ -1417,6 +1421,7 @@ pub fn finish(p: &mut Project, cache: &Path) -> Result<(), String> {
             "This cut exceeds the target. Review pinned moments and complete sentences.".into(),
         );
     }
+    crate::proof::audit_continuity(p);
     crate::screen::prepare(p)?;
     crate::joins::prepare(p, cache)?;
     if !p.story.screen.redact {

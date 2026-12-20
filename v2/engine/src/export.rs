@@ -255,9 +255,17 @@ fn build_segment_ass(
                     .story
                     .word_cues
                     .iter()
-                    .filter(|w| w.start >= cue.start - 0.05 && w.end <= cue.end + 0.05)
+                    .filter(|w| {
+                        let mid = (w.start + w.end) * 0.5;
+                        mid >= cue.start - 0.01 && mid <= cue.end + 0.01
+                    })
                     .collect();
-                if matching.len() == phrase_words.len() && !matching.is_empty() {
+                if !matching.is_empty() {
+                    let tokens: Vec<&str> = if matching.len() == phrase_words.len() {
+                        phrase_words
+                    } else {
+                        matching.iter().map(|w| w.text.as_str()).collect()
+                    };
                     for (active_idx, w) in matching.iter().enumerate() {
                         let ws = (w.start - span_t_start).clamp(0.0, span_dur);
                         let next_s = matching
@@ -269,7 +277,7 @@ fn build_segment_ass(
                             continue;
                         }
                         let mut rendered = String::new();
-                        for (wi, token) in phrase_words.iter().enumerate() {
+                        for (wi, token) in tokens.iter().enumerate() {
                             if wi > 0 {
                                 rendered.push(' ');
                             }
@@ -338,6 +346,10 @@ fn build_segment_ass(
 #[derive(Debug, Clone)]
 struct VideoRenderJob {
     reframe: bool,
+    studio_frame: bool,
+    has_header: bool,
+    burn_captions: bool,
+    color_filter: String,
     masks: Vec<[u32; 4]>,
     fade: bool,
     black: bool,
@@ -462,6 +474,18 @@ fn build_video_jobs(
             && !project.story.screen.dissolve
             && !project.story.screen.redact
             && (has_focal_anchor || project.story.screen.frame);
+        let studio_frame = target_w >= 1280
+            && target_w > target_h
+            && !reframe
+            && !project.story.screen.redact
+            && (project.story.screen.studio
+                || (project.story.mode == "demo" && (burn_captions || has_header)));
+        let color_filter = project
+            .story
+            .color_filters
+            .get(&seg.video_clip_id)
+            .cloned()
+            .unwrap_or_default();
         if hold.as_ref() != project.story.screen.holds.get(&seg.id) {
             return Err("Rebuild this dissolve before exporting.".into());
         }
@@ -470,7 +494,7 @@ fn build_video_jobs(
             "{:x}",
             Sha256::digest(
                 format!(
-                    "screen-v6|{reframe}|{key}|{masks:?}|{fade}|{black}|{hold:?}|{}|{}",
+                    "screen-v7|{reframe}|{studio_frame}|{color_filter}|{key}|{masks:?}|{fade}|{black}|{hold:?}|{}|{}",
                     project.story.headline, project.story.brand_name
                 )
                 .as_bytes()
@@ -491,6 +515,10 @@ fn build_video_jobs(
 
         jobs.push(VideoRenderJob {
             reframe,
+            studio_frame,
+            has_header,
+            burn_captions,
+            color_filter,
             masks,
             fade,
             black,
@@ -558,24 +586,76 @@ fn render_video_segment(
     }
 
     let mut vf_parts = vec!["setpts=PTS-STARTPTS".to_string()];
-    vf_parts.extend(crate::joins::transform(
-        &job.masks, job.zoom, job.eye_x, job.eye_y,
-    ));
-    if job.reframe {
-        let r = target_w as f64 / target_h as f64;
-        vf_parts.push(format!("crop=w='min(iw,ih*{r})':h='min(ih,iw/{r})':x='clip(iw*{}-ow/2,0,iw-ow)':y='clip(ih*{}-oh/2,0,ih-oh)'",job.eye_x.clamp(0.,1.),job.eye_y.clamp(0.,1.)));
+    let animate_zoom = !job.reframe && job.masks.is_empty() && job.zoom > 1.001 && job.dur >= 1.8;
+    let (inner_w, inner_h, pad_x, pad_y) = if job.studio_frame {
+        let top = ((target_h as f64) * if job.has_header { 0.072 } else { 0.025 }).round() as u32;
+        let bot = ((target_h as f64) * if job.burn_captions { 0.105 } else { 0.030 }).round() as u32;
+        let side = ((target_w as f64) * 0.022).round() as u32;
+        let iw = target_w.saturating_sub(side * 2) & !1;
+        let ih = target_h.saturating_sub(top + bot) & !1;
+        (iw.max(320), ih.max(240), side, top)
+    } else {
+        (target_w, target_h, 0, 0)
+    };
+    if animate_zoom {
+        vf_parts.extend(crate::joins::transform_animated(
+            &job.masks,
+            job.zoom,
+            job.eye_x,
+            job.eye_y,
+            job.dur,
+            inner_w,
+            inner_h,
+            true,
+        ));
+    } else {
+        vf_parts.extend(crate::joins::transform(
+            &job.masks, job.zoom, job.eye_x, job.eye_y,
+        ));
+        if job.reframe {
+            let r = target_w as f64 / target_h as f64;
+            vf_parts.push(format!("crop=w='min(iw,ih*{r})':h='min(ih,iw/{r})':x='clip(iw*{}-ow/2,0,iw-ow)':y='clip(ih*{}-oh/2,0,ih-oh)'",job.eye_x.clamp(0.,1.),job.eye_y.clamp(0.,1.)));
+        }
+        vf_parts.push(format!(
+            "scale={inner_w}:{inner_h}:force_original_aspect_ratio=decrease,pad={inner_w}:{inner_h}:(ow-iw)/2:(oh-ih)/2:color=#0D0D0F,setsar=1"
+        ));
     }
-    vf_parts.push(format!(
-        "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1",
-        target_w, target_h, target_w, target_h
-    ));
+    if job.studio_frame {
+        // Place the clean framed recording onto the studio matte canvas with a subtle 1px bezel.
+        let bx = pad_x.saturating_sub(1);
+        let by = pad_y.saturating_sub(1);
+        let bw = (inner_w + 2).min(target_w.saturating_sub(bx));
+        let bh = (inner_h + 2).min(target_h.saturating_sub(by));
+        vf_parts.push(format!(
+            "pad={target_w}:{target_h}:{pad_x}:{pad_y}:color=#0D0D0F,drawbox=x={bx}:y={by}:w={bw}:h={bh}:color=#2A2A2E:t=1"
+        ));
+    }
+    if !job.color_filter.is_empty() {
+        vf_parts.push(job.color_filter.clone());
+    }
     vf_parts.push(look_filter(look).to_string());
     if let Some(name) = &job.hold {
         let ms = crate::transitions::DISSOLVE_MS;
+        let live_name = crate::joins::live_clip_name(name);
+        let cache_parent = job.out_seg.parent().and_then(Path::parent);
+        let use_live = cache_parent.is_some_and(|dir| dir.join(&live_name).is_file());
+        let src_movie = if use_live { live_name } else { name.clone() };
         // Normalize VFR footage first. FFmpeg blend may evaluate T in
         // the secondary stream time base. N counts incoming frames from 1.
         let alpha = format!("min(1,(N-1)*1000/({target_fps:.3}*{ms}))");
-        vf_parts.push(format!("fps={target_fps:.3},format=yuv420p[incoming];movie=filename=../{name}:dec_threads=1,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=0.25,scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,{},format=yuv420p[previous];[incoming][previous]blend=enable='lt(t,{ms}/1000)':all_expr='A*{alpha}+B*(1-{alpha})'",look_filter(look)));
+        let prev_pad = if job.studio_frame {
+            format!(
+                "scale={inner_w}:{inner_h}:force_original_aspect_ratio=decrease,pad={inner_w}:{inner_h}:(ow-iw)/2:(oh-ih)/2:color=#0D0D0F,pad={target_w}:{target_h}:{pad_x}:{pad_y}:color=#0D0D0F,setsar=1"
+            )
+        } else {
+            format!(
+                "scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+            )
+        };
+        vf_parts.push(format!(
+            "fps={target_fps:.3},format=yuv420p[incoming];movie=filename=../{src_movie}:dec_threads=1,setpts=PTS-STARTPTS,fps={target_fps:.3},tpad=stop_mode=clone:stop_duration=0.25,{prev_pad},{},format=yuv420p[previous];[incoming][previous]blend=enable='lt(t,{ms}/1000)':all_expr='A*{alpha}+B*(1-{alpha})'",
+            look_filter(look)
+        ));
     }
     if job.black {
         vf_parts.push(format!(

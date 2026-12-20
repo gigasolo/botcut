@@ -1,6 +1,7 @@
 mod alternatives;
 mod ask;
 mod campaign;
+mod color;
 mod director;
 mod dsp;
 mod edl;
@@ -11,6 +12,7 @@ mod joins;
 mod json;
 mod media;
 mod preview;
+mod proof;
 mod qwen;
 mod screen;
 mod storage;
@@ -347,6 +349,20 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
         }
     }
     storage::check_sources(&mut project)?;
+    // Automatically match secondary camera colors and track moving speaker eye points
+    color::match_project_cameras(&mut project);
+    for clip in project
+        .clips
+        .iter()
+        .filter(|c| matches!(c.role.as_str(), "main" | "angle") && c.duration >= 4.0)
+        .cloned()
+        .collect::<Vec<_>>()
+    {
+        let track = media::detect_eye_track(Path::new(&clip.path), clip.duration, 24);
+        if !track.is_empty() {
+            project.story.eye_tracks.insert(clip.id, track);
+        }
+    }
     // Slice all B-roll clips into sharp beats
     let broll_clips: Vec<Clip> = project
         .clips
@@ -642,6 +658,7 @@ fn cmd_direct(args: &[String]) -> Result<(), String> {
                 for opt in options.split(',') {
                     match opt {
                         "off" if options == "off" => {}
+                        "studio" => screen.studio = true,
                         "frame" => screen.frame = true,
                         "waits" => screen.waits = true,
                         "redact" => screen.redact = true,

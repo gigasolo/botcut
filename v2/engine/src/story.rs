@@ -25,6 +25,9 @@ pub struct Cue {
 pub struct Story {
     pub accent: String,
     pub terms: String,
+    pub headline: String,
+    pub brand_name: String,
+    pub lead_in_ms: u32,
     pub instruction: String,
     pub summary: String,
     pub speech: bool,
@@ -48,6 +51,8 @@ pub struct Story {
     pub strategy: String,
     pub rationale: String,
     pub activity: BTreeMap<usize, Vec<[f64; 3]>>,
+    pub regions: BTreeMap<usize, Vec<[f64; 5]>>,
+    pub vlm_focus: BTreeMap<usize, [f64; 3]>,
     pub changes: BTreeMap<usize, Vec<f64>>,
     pub cues: Vec<Cue>,
     pub thumbs: BTreeMap<usize, String>,
@@ -66,7 +71,7 @@ impl Story {
     pub fn validate(&mut self) -> Result<(), String> {
         if !matches!(
             self.ranker.as_str(),
-            "" | "local" | "auto" | "huey" | "duey"
+            "" | "local" | "auto" | "huey" | "duey" | "vision"
         ) {
             return Err("Unknown ranking provider".into());
         }
@@ -249,9 +254,21 @@ fn tokens(text: &str) -> HashSet<String> {
                 )
         })
         .map(|w| {
-            let stem = w.trim_end_matches('s').trim_end_matches("ing");
+            let stem = if w.len() > 5 && w.ends_with("ing") {
+                &w[..w.len() - 3]
+            } else if w.len() > 4 && w.ends_with("ed") {
+                &w[..w.len() - 2]
+            } else if w.len() > 4 && w.ends_with('s') && !w.ends_with("ss") {
+                &w[..w.len() - 1]
+            } else {
+                w.as_str()
+            };
             match stem {
-                "cam" => "camera".to_string(),
+                "cam" | "cams" => "camera".to_string(),
+                "mic" | "mics" => "audio".to_string(),
+                "subtitle" | "subtitles" => "caption".to_string(),
+                "toggle" | "chang" => "switch".to_string(),
+                "render" | "sav" => "export".to_string(),
                 _ => stem.to_string(),
             }
         })
@@ -335,8 +352,15 @@ fn housekeeping(t: &str) -> bool {
     .any(|s| t.trim_start().starts_with(s))
 }
 fn dependent(t: &str) -> bool {
+    let trimmed = t.trim_start();
     [
         "and then ",
+        "and you're ",
+        "and we're ",
+        "and we ",
+        "and so ",
+        "so that ",
+        "but ",
         "as i said",
         "as you saw",
         "as mentioned",
@@ -345,9 +369,11 @@ fn dependent(t: &str) -> bool {
         "because of that",
         "so that's why",
         "and that's how",
+        "do that ",
     ]
     .iter()
-    .any(|s| t.trim_start().starts_with(s))
+    .any(|s| trimmed.starts_with(s))
+        || trimmed.contains("do that with ")
 }
 
 // Keep the payoff close to its evidence. Distant results must share subject
@@ -737,6 +763,9 @@ pub fn select(p: &mut Project) -> Result<(), String> {
     p.story.worker.clear();
     if p.story.mode == "cleanup" || p.lines.is_empty() {
         return Ok(());
+    }
+    if p.story.ranker == "vision" {
+        return crate::vision_director::direct_with_vision(p);
     }
     crate::events::stage("Matching the opening to supporting footage");
     let goal = tokens(&p.story.brief);
@@ -1158,10 +1187,17 @@ pub fn compile(p: &mut Project) -> Result<(), String> {
                 words.push(w.text.as_str());
                 text.push(w.text.as_str());
                 end = w.end.min(seg.source_end);
-                if words.len() >= 6
-                    || words.join(" ").chars().count() >= 34
-                    || (words.len() >= 3 && w.text.ends_with([',', '.', '?', '!']))
-                {
+                let char_len: usize =
+                    words.iter().map(|s| s.chars().count()).sum::<usize>() + words.len().saturating_sub(1);
+                let lower_last = w.text.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+                let dangling_end = matches!(
+                    lower_last.as_str(),
+                    "a" | "an" | "the" | "of" | "to" | "in" | "on" | "for" | "with" | "and" | "or" | "might" | "be" | "is" | "are" | "that" | "your" | "our"
+                );
+                let punct_break = words.len() >= 3 && w.text.ends_with([',', '.', '?', '!']);
+                let hard_cap = words.len() >= 7 || char_len >= 42;
+                let soft_cap = (words.len() >= 5 || char_len >= 32) && !dangling_end;
+                if punct_break || hard_cap || soft_cap {
                     if end > start {
                         cues.push(Cue {
                             start: seg.timeline_start + start - seg.source_start,
@@ -1384,19 +1420,41 @@ pub fn finish(p: &mut Project, cache: &Path) -> Result<(), String> {
     crate::screen::prepare(p)?;
     crate::joins::prepare(p, cache)?;
     if !p.story.screen.redact {
+        let mut thumb_jobs = Vec::new();
         for s in p.timeline.iter().take(12) {
             let c = p
                 .clip_by_id(s.video_clip_id)
                 .ok_or("Missing video source")?;
             let time = (s.video_start + s.video_end) / 2.;
             let path = cache.join(format!("shot-{}-{time:.3}.jpg", p.story.sources[&c.id]));
-            if !path.exists() {
-                media::extract_thumb(Path::new(&c.path), time, &path);
+            thumb_jobs.push((s.id, c.path.clone(), time, path));
+        }
+        let missing: Vec<_> = thumb_jobs
+            .iter()
+            .filter(|(_, _, _, path)| !path.exists())
+            .map(|(_, src, time, path)| (src.clone(), *time, path.clone()))
+            .collect();
+        if !missing.is_empty() {
+            let queue = std::sync::Arc::new(std::sync::Mutex::new(missing));
+            let workers = 4.min(queue.lock().unwrap().len());
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let q = queue.clone();
+                handles.push(std::thread::spawn(move || loop {
+                    let next = q.lock().unwrap().pop();
+                    let Some((src, time, path)) = next else { break };
+                    media::extract_thumb(Path::new(&src), time, &path);
+                }));
             }
+            for h in handles {
+                let _ = h.join();
+            }
+        }
+        for (id, _, _, path) in thumb_jobs {
             if path.exists() {
                 p.story
                     .thumbs
-                    .insert(s.id, path.to_string_lossy().into_owned());
+                    .insert(id, path.to_string_lossy().into_owned());
             }
         }
         let first = &p.timeline[0];
@@ -1447,8 +1505,6 @@ pub fn finish(p: &mut Project, cache: &Path) -> Result<(), String> {
             }
         }
     }
-    use sha2::{Digest, Sha256};
-    let mut digest = Sha256::new();
     if p.story.caption_style == "words"
         && p.lines
             .iter()
@@ -1458,6 +1514,25 @@ pub fn finish(p: &mut Project, cache: &Path) -> Result<(), String> {
             .warnings
             .push("Using phrases where word timestamps are unavailable.".into());
     }
+    let preview = preview_audio_path(p, cache)?;
+    if !preview.is_file() {
+        let mix = cache.join("mix.wav");
+        dsp::mix_timeline(p, cache, &mix)?;
+        let staged = tempfile::Builder::new()
+            .suffix(".wav")
+            .tempfile_in(cache)
+            .map_err(|e| e.to_string())?;
+        export::master_audio(&mix, staged.path(), p.dials.audio_polish)?;
+        staged.persist(&preview).map_err(|e| e.to_string())?;
+    }
+    p.preview_audio = preview.to_string_lossy().into_owned();
+    storage::check_sources(p)?;
+    Ok(())
+}
+
+pub fn preview_audio_path(p: &Project, cache: &Path) -> Result<std::path::PathBuf, String> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
     digest.update(if p.story.speech { b"voice" } else { b"mix-2" });
     digest.update(p.dials.audio_polish.to_le_bytes());
     digest.update(p.story.music_source.as_bytes());
@@ -1476,20 +1551,7 @@ pub fn finish(p: &mut Project, cache: &Path) -> Result<(), String> {
         }
     }
     let key = digest.finalize();
-    let preview = cache.join(format!("preview-{key:x}.wav"));
-    if !preview.is_file() {
-        let mix = cache.join("mix.wav");
-        dsp::mix_timeline(p, cache, &mix)?;
-        let staged = tempfile::Builder::new()
-            .suffix(".wav")
-            .tempfile_in(cache)
-            .map_err(|e| e.to_string())?;
-        export::master_audio(&mix, staged.path(), p.dials.audio_polish)?;
-        staged.persist(&preview).map_err(|e| e.to_string())?;
-    }
-    p.preview_audio = preview.to_string_lossy().into_owned();
-    storage::check_sources(p)?;
-    Ok(())
+    Ok(cache.join(format!("preview-{key:x}.wav")))
 }
 
 fn brand_text(text: &str, terms: &str) -> String {

@@ -66,7 +66,8 @@ fn word_vec(text: &str) -> Vec<String> {
 }
 
 fn same_take(a: &str, b: &str) -> bool {
-    // Similar wording is not evidence that the objects or conditions agree.
+    // Compare core words (without vocal fillers), protecting numeric tokens,
+    // negations, and parallel examples with distinct objects.
     let core = |t: &str| {
         word_vec(t)
             .into_iter()
@@ -74,7 +75,43 @@ fn same_take(a: &str, b: &str) -> bool {
             .collect::<Vec<_>>()
     };
     let x = core(a);
-    x.len() >= 4 && x == core(b)
+    let y = core(b);
+    if x.len() < 4 || y.len() < 4 {
+        return false;
+    }
+    if x == y {
+        return true;
+    }
+    // Extract numeric tokens and negation polarity; any mismatch means distinct claims.
+    let nums = |v: &[String]| -> Vec<String> {
+        v.iter()
+            .filter(|w| w.chars().any(|c| c.is_ascii_digit()))
+            .cloned()
+            .collect()
+    };
+    let has_neg = |v: &[String]| {
+        v.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "no" | "not" | "never" | "dont" | "don't" | "cant" | "can't" | "wont" | "won't" | "without" | "none"
+            )
+        })
+    };
+    if nums(&x) != nums(&y) || has_neg(&x) != has_neg(&y) {
+        return false;
+    }
+    // Allow fuzzy retake match only when the opening 3-word prefix agrees AND
+    // content-word Jaccard similarity >= 0.72 (catches minor flubs/restarts without
+    // merging parallel examples like "my first computer / my first phone").
+    let prefix_match = x.len() >= 3 && y.len() >= 3 && x[..3] == y[..3];
+    if !prefix_match {
+        return false;
+    }
+    let sx: HashSet<&str> = x.iter().map(String::as_str).collect();
+    let sy: HashSet<&str> = y.iter().map(String::as_str).collect();
+    let shared = sx.intersection(&sy).count();
+    let union = sx.union(&sy).count().max(1);
+    shared >= 4 && (shared as f64 / union as f64) >= 0.72
 }
 
 /// Closed-class vocal fillers only. Never "like", "so", "you know", or emphasis doubles.
@@ -596,25 +633,39 @@ Return ONLY strict JSON matching: {\"keep\":[{\"id\":0,\"reason\":\"clean take\"
     }
     let body = JsonValue::Object(body_fields).to_compact_string();
 
-    let out = match Command::new("curl")
-        .args([
-            "-sS",
-            "--max-time",
-            "45",
-            "-X",
-            "POST",
-            &endpoint,
-            "-H",
-            "Content-Type: application/json",
-            "-H",
-            &format!("Authorization: Bearer {}", api_key),
-            "-d",
-            &body,
-        ])
-        .output()
-    {
-        Ok(o) if o.status.success() => o,
-        _ => return false,
+    let out = {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = match Command::new("curl")
+            .args([
+                "-sS",
+                "--max-time",
+                "45",
+                "-X",
+                "POST",
+                &endpoint,
+                "-H",
+                "Content-Type: application/json",
+                "-H",
+                "@-",
+                "-d",
+                &body,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = writeln!(stdin, "Authorization: Bearer {}", api_key);
+        }
+        match child.wait_with_output() {
+            Ok(o) if o.status.success() => o,
+            _ => return false,
+        }
     };
 
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -995,8 +1046,22 @@ pub fn rebuild_timeline(project: &mut Project) -> Result<(), String> {
                     }
                 }
             } else {
-                // First kept span: trim dead intro, leave gentle air_in snapped into silence
-                let in_edge = snap_cut_in(&silences, r_start, profile.air_in, 0.0);
+                // First kept span: trim dead intro, leave gentle air_in snapped into silence.
+                // In demo mode (or when lead_in_ms is set), pull in_edge slightly earlier to catch
+                // an immediate pre-speech UI/camera switch without entering excluded speech.
+                let mut desired_air = profile.air_in.max(project.story.lead_in_ms as f64 / 1000.0);
+                if project.story.mode == "demo" {
+                    if let Some(events) = project.story.changes.get(&line.clip_id) {
+                        if let Some(&ev) = events
+                            .iter()
+                            .rev()
+                            .find(|&&t| t >= r_start - 0.85 && t < r_start - 0.05)
+                        {
+                            desired_air = desired_air.max((r_start - ev + 0.15).min(0.90));
+                        }
+                    }
+                }
+                let in_edge = snap_cut_in(&silences, r_start, desired_air, 0.0);
                 spans.push(RawSpan {
                     clip_id: line.clip_id,
                     start: in_edge,
@@ -1364,6 +1429,7 @@ pub fn direct_with_provider(project: &mut Project, cloud: bool) -> Result<(), St
             }
         }
         crate::story::select(project)?;
+        crate::vision_director::auto_lay_broll(project);
         project.director_cache_hash = hash;
     }
 

@@ -15,6 +15,8 @@ pub fn brief(p: &Value) -> Value {
         v => v,
     });
     value["terms"] = json!(txt(&s["terms"]));
+    value["headline"] = json!(txt(&s["headline"]));
+    value["brand_name"] = json!(txt(&s["brand_name"]));
     value["ask"] = json!("");
     value["editor"] = json!("local");
     value["voice"] = json!(if s["speech"] == true {
@@ -50,7 +52,7 @@ pub fn read_route() -> String {
 }
 impl Studio {
     pub fn busy(&self) -> bool {
-        self.job.is_some() || self.preparing.is_some()
+        self.job.is_some() || self.preparing.is_some() || self.fast_edit.is_some()
     }
     pub fn dirty(&self) -> bool {
         !self.p.is_null() && self.draft != brief(&self.p)
@@ -59,9 +61,25 @@ impl Studio {
         self.dirty() || !self.undo.is_empty() || !self.redo.is_empty()
     }
     pub fn switch(&mut self, id: u64) -> Result<()> {
-        let mut r = self.request("direct", format!("Loading V{id}"));
-        r.args.extend(["--switch-cut".into(), id.to_string()]);
-        self.start(r)
+        ensure!(!self.busy(), "Already working");
+        let file = self.file.clone();
+        let rev = self.rev.clone();
+        let title = format!("Loading V{id}");
+        self.reopen = false;
+        self.repair = None;
+        self.failed = false;
+        self.output = None;
+        self.output_is_dir = false;
+        self.retry = None;
+        self.message = title.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = botcut_engine::fast_switch_cut(&file, &rev, id as usize)
+                .map_err(|e| anyhow::anyhow!(e));
+            let _ = tx.send(res);
+        });
+        self.fast_edit = Some((title, true, rx));
+        Ok(())
     }
     pub fn route_label(&self) -> &'static str {
         if !self.superwhisper {
@@ -103,6 +121,7 @@ impl Studio {
             || error.contains("Reopen")
             || error.contains("changed after saving");
         if job.commit && error.starts_with("MP4 saved.") {
+            self.output_is_dir = job.request.output.as_ref().is_some_and(|p| p.is_dir());
             self.output = job.request.output.clone();
         } else if stale || job.commit || job.request.output.as_ref().is_some_and(|out| out.exists())
         {

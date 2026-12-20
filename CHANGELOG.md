@@ -2,6 +2,14 @@
 
 User-facing changes in this fork. Dates are the days the work landed on `master`.
 
+## 2026-12-19 · In-process studio, Vision AI director, and broadcast craft
+
+- **Fast native performance:** `v2/bin/build` and `v2/bin/run` now build and launch the GPUI studio in release mode. Linked `botcut-engine` in-process so word cuts, corrections, line toggles, pins, undo/redo, and version switches complete without spawning a CLI subprocess or tearing down GStreamer when audio and video spans are unchanged.
+- **Smaller projects and faster pipelines:** Deduplicated immutable source caches across `saved_cuts`, reused verified mastered preview audio during export instead of double-loudnorming, accelerated seek proxies with VA-API, parallelized OCR scans, thumbnails, and B-roll slicing, sped up multi-cam audio sync, eliminated per-frame `stat()` calls in the UI, and canceled stale standby GStreamer decoders on scrub.
+- **Vision AI director and real Ask editing:** Added an opt-in Vision AI director (`--ranker vision`) that inspects keyframes alongside the full multi-clip transcript to choose openings, visual lead-in pre-roll, headlines, and focus crops within a hard duration ceiling. Upgraded `Ask` via Qwen4 or Grok 4.7 to read the full transcript for surgical line drops, restores, filler removal, and headline edits, expanded local commands, and fixed the inverted `Remove repeats` bug.
+- **Editorial framing, captions, and audio polish:** Upgraded captions to `Inter` / `IBM Plex Sans` with active-word karaoke highlighting inside balanced phrases and format-aware safe zones (16% bottom margin for 9:16 vertical). Added opaque Swiss top brand/headline bars (`--brand`, `--headline`) and bottom matte caption bands, upgraded campaigns to 1080p with focal-anchored vertical/square reframing, added true overlapping equal-power audio crossfades, per-clip loudness leveling, RMS music ducking with bookend fades, automatic interior B-roll laying, and demo opening pre-roll for pre-speech UI/camera switches.
+- **AI-first GPUI studio UX & watcher:** Added a 22px proportional clip micro-timeline, inline clickable word pills in Transcript with live playhead highlighting, a persistent Ask bar on Moments, painted non-jittering text caret with word navigation, live headline and karaoke caption preview, multi-aspect safe guides (`J` cycles 16:9 / 9:16 / 1:1), Clean-mode exit control, and pro transport shortcuts (`K`, `H`/`L`, `,`/`.`, `P`, `Del`, `V`). Upgraded `botcut-watch` with human-readable draft filenames, error logs, low-disk guards, configurable targets, and clean signal shutdown.
+
 ## 2026-12-19 · Phase 14 · Editorial intelligence
 
 - Create New Cut in Demo and Update now favors openings that match the brief and connects them to a nearby demonstration or result. BotCut skips common production directions and downranks greetings and sign-offs.

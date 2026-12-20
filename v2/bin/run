@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
-APP="$ROOT/playback/target/debug/botcut-playback"
+if [[ "${BOTCUT_DEBUG:-0}" == "1" ]]; then
+    APP="$ROOT/playback/target/debug/botcut-playback"
+else
+    APP="$ROOT/playback/target/release/botcut-playback"
+fi
 export BOTCUT_ENGINE="${BOTCUT_ENGINE:-$ROOT/engine/target/release/botcut-engine}"
 if [[ ! -x "$APP" || ! -x "$BOTCUT_ENGINE" ]]; then
     "$ROOT/bin/build"

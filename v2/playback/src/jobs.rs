@@ -40,12 +40,15 @@ fn hosted(args: &[String]) -> bool {
     args.first().is_some_and(|s| s == "direct")
         && (args.get(4).is_some_and(|s| s == "--ask") && args.get(5).is_some_and(|s| s == "grok")
             || args.get(4).is_some_and(|s| s != "--ask")
-                && args
-                    .iter()
-                    .rev()
-                    .nth(2)
-                    .is_some_and(|s| s == "--review-timing")
-                && args.iter().rev().nth(1).is_some_and(|s| s == "--seconds"))
+                && (args
+                    .windows(2)
+                    .any(|w| w[0] == "--ranker" && w[1] == "vision")
+                    || args
+                        .iter()
+                        .rev()
+                        .nth(2)
+                        .is_some_and(|s| s == "--review-timing")
+                        && args.iter().rev().nth(1).is_some_and(|s| s == "--seconds")))
 }
 #[test]
 fn explicit_hosted_only() {

@@ -6,7 +6,11 @@ use gstreamer_app::AppSink;
 use serde_json::Value;
 use std::{
     path::Path,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -277,7 +281,22 @@ impl Decoder {
         let w = fmt.get::<i32>("width")? as u32;
         let h = fmt.get::<i32>("height")? as u32;
         let bytes = sample.buffer().unwrap().map_readable()?;
-        let mut image = image::RgbaImage::from_raw(w, h, bytes.as_slice().to_vec())
+        let row_bytes = (w as usize) * 4;
+        let expected_len = row_bytes * (h as usize);
+        let raw = bytes.as_slice();
+        let pixel_buf = if raw.len() == expected_len {
+            raw.to_vec()
+        } else if h > 0 && raw.len() > expected_len && raw.len() % (h as usize) == 0 {
+            let stride = raw.len() / (h as usize);
+            let mut packed = Vec::with_capacity(expected_len);
+            for y in 0..(h as usize) {
+                packed.extend_from_slice(&raw[y * stride..y * stride + row_bytes]);
+            }
+            packed
+        } else {
+            anyhow::bail!("Invalid video stride")
+        };
+        let mut image = image::RgbaImage::from_raw(w, h, pixel_buf)
             .context("Invalid video stride")?;
         for &[x, y, r, b] in &self.shot.masks {
             for row in (y * h / 10000)..(b * h).div_ceil(10000) {
@@ -374,7 +393,12 @@ fn run(p: Value, silent: bool, rx: mpsc::Receiver<Control>, out: &Mutex<Display>
     audio.0.set_state(State::Paused)?;
     audio.0.state(ClockTime::from_seconds(8)).0?;
     let mut dec = Decoder::open(&list[0], 0)?;
-    let mut standby: Option<std::thread::JoinHandle<Result<Decoder>>> = None;
+    let mut standby: Option<(Arc<AtomicBool>, std::thread::JoinHandle<Result<Decoder>>)> = None;
+    let cancel_standby = |slot: &mut Option<(Arc<AtomicBool>, std::thread::JoinHandle<Result<Decoder>>)>| {
+        if let Some((flag, _handle)) = slot.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    };
     let mut playing = false;
     let mut index = 0;
     let mut t = 0;
@@ -438,9 +462,8 @@ fn run(p: Value, silent: bool, rx: mpsc::Receiver<Control>, out: &Mutex<Display>
         let i = list.partition_point(|s| s.end <= t).min(list.len() - 1);
         if index != i || jump.is_some() {
             if i == index + 1 && standby.is_some() && jump.is_none() {
-                dec = standby
-                    .take()
-                    .unwrap()
+                let (_, handle) = standby.take().unwrap();
+                dec = handle
                     .join()
                     .map_err(|_| anyhow::anyhow!("Video decoder stopped"))??;
             } else if dec.shot.path == list[i].path && dec.shot.crop == list[i].crop {
@@ -449,7 +472,7 @@ fn run(p: Value, silent: bool, rx: mpsc::Receiver<Control>, out: &Mutex<Display>
                 dec = Decoder::open(&list[i], t)?;
             }
             if index != i {
-                standby = None
+                cancel_standby(&mut standby);
             }
             new_shot = true;
             index = i;
@@ -469,9 +492,24 @@ fn run(p: Value, silent: bool, rx: mpsc::Receiver<Control>, out: &Mutex<Display>
         }
         if new_shot && index + 1 < list.len() {
             new_shot = false;
-            if standby.is_none() {
-                let s = list[index + 1].clone();
-                standby = Some(thread::spawn(move || Decoder::open(&s, s.start)));
+            let next_shot = &list[index + 1];
+            // Only spin up a standby decoder when the following shot changes source or crop;
+            // same-file same-crop cuts reuse the active decoder directly without pipeline churn.
+            let needs_standby =
+                next_shot.path != dec.shot.path || next_shot.crop != dec.shot.crop;
+            if needs_standby && standby.is_none() {
+                let s = next_shot.clone();
+                let flag = Arc::new(AtomicBool::new(false));
+                let cancel = flag.clone();
+                standby = Some((
+                    flag,
+                    thread::spawn(move || {
+                        if cancel.load(Ordering::Relaxed) {
+                            anyhow::bail!("Canceled standby")
+                        }
+                        Decoder::open(&s, s.start)
+                    }),
+                ));
             }
         }
         thread::sleep(Duration::from_millis(if playing { 4 } else { 12 }));

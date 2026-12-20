@@ -28,42 +28,84 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
             .suffix(".mp4")
             .tempfile_in(&cache)
             .map_err(|e| e.to_string())?;
-        let status = Command::new("ffmpeg")
-            .args([
-                "-nostdin",
-                "-v",
-                "error",
-                "-y",
-                "-threads",
-                "4",
-                "-i",
-                &c.path,
-                "-map",
-                "0:V:0",
-                "-an",
-                "-vf",
-                "scale=960:-2:flags=fast_bilinear,setsar=1",
-                "-fps_mode",
-                "passthrough",
-                "-c:v",
-                "libx264",
-                "-threads",
-                "4",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "19",
-                "-g",
-                "12",
-                "-bf",
-                "0",
-                "-pix_fmt",
-                "yuv420p",
-            ])
-            .arg(temp.path())
-            .status()
-            .map_err(|e| e.to_string())?;
-        if !status.success() || (media::probe(temp.path())?.duration - c.duration).abs() > 0.1 {
+        let vaapi_ok = if std::path::Path::new("/dev/dri/renderD128").exists() {
+            Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-y",
+                    "-vaapi_device",
+                    "/dev/dri/renderD128",
+                    "-hwaccel",
+                    "vaapi",
+                    "-hwaccel_output_format",
+                    "vaapi",
+                    "-i",
+                    &c.path,
+                    "-map",
+                    "0:V:0",
+                    "-an",
+                    "-vf",
+                    "scale_vaapi=w=960:h=-2:format=nv12",
+                    "-fps_mode",
+                    "passthrough",
+                    "-c:v",
+                    "h264_vaapi",
+                    "-qp",
+                    "22",
+                    "-g",
+                    "12",
+                    "-bf",
+                    "0",
+                ])
+                .arg(temp.path())
+                .status()
+                .is_ok_and(|s| s.success())
+        } else {
+            false
+        };
+        let status_ok = if vaapi_ok {
+            true
+        } else {
+            Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-y",
+                    "-threads",
+                    "4",
+                    "-i",
+                    &c.path,
+                    "-map",
+                    "0:V:0",
+                    "-an",
+                    "-vf",
+                    "scale=960:-2:flags=fast_bilinear,setsar=1",
+                    "-fps_mode",
+                    "passthrough",
+                    "-c:v",
+                    "libx264",
+                    "-threads",
+                    "4",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "19",
+                    "-g",
+                    "12",
+                    "-bf",
+                    "0",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(temp.path())
+                .status()
+                .map_err(|e| e.to_string())?
+                .success()
+        };
+        if !status_ok || (media::probe(temp.path())?.duration - c.duration).abs() > 0.1 {
             return Err("Could not verify seek cache".into());
         }
         staged.push((temp, dest));

@@ -195,9 +195,61 @@ fn round3(v: f64) -> f64 {
 impl Project {
     // Only inactive versions are stored alongside the working edit. Detach the
     // list before taking a snapshot so repeated switches never nest history.
+    // Strip heavy immutable per-source caches (silences, changes, activity,
+    // clip waveforms) from archived snapshots and rehydrate them on switch.
     pub fn change_cut(&mut self, target: Option<usize>) -> Result<(), String> {
         let mut saved = std::mem::take(&mut self.saved_cuts);
-        let snapshot = self.to_json();
+        let active_sources = self.story.sources.clone();
+        let active_silences = self.silences.clone();
+        let active_story_silences = self.story.silences.clone();
+        let active_changes = self.story.changes.clone();
+        let active_activity = self.story.activity.clone();
+        let active_waveforms: std::collections::BTreeMap<usize, Vec<f64>> = self
+            .clips
+            .iter()
+            .filter(|c| !c.waveform.is_empty())
+            .map(|c| (c.id, c.waveform.clone()))
+            .collect();
+
+        let mut compact = self.clone();
+        compact.silences.clear();
+        compact.story.silences.clear();
+        for c in &mut compact.clips {
+            c.waveform.clear();
+        }
+        // Keep at most one archived copy of changes/activity per source fingerprint
+        // (for sibling reuse on pre-analysis branches) and strip older duplicates.
+        for prev in &mut saved {
+            if let JsonValue::Object(ref mut fields) = prev {
+                if let Some((_, JsonValue::Object(ref mut story_fields))) =
+                    fields.iter_mut().find(|(k, _)| k == "story")
+                {
+                    let same_sources = story_fields
+                        .iter()
+                        .find(|(k, _)| k == "sources")
+                        .and_then(|(_, v)| match v {
+                            JsonValue::Object(m) => Some(m),
+                            _ => None,
+                        })
+                        .is_some_and(|m| {
+                            active_sources.iter().all(|(id, fp)| {
+                                m.iter().any(|(k, v)| {
+                                    k == &id.to_string() && v.as_str() == Some(fp.as_str())
+                                })
+                            })
+                        });
+                    if same_sources {
+                        for (k, v) in story_fields.iter_mut() {
+                            if k == "changes" || k == "activity" {
+                                *v = JsonValue::Object(vec![]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let snapshot = compact.to_json();
+
         if let Some(id) = target {
             let pos = saved
                 .iter()
@@ -205,6 +257,39 @@ impl Project {
                 .ok_or("Unknown cut")?;
             let mut next = Self::from_json(&saved.swap_remove(pos))?;
             next.title = self.title.clone();
+            // Rehydrate immutable per-source caches for matching source fingerprints.
+            if next.silences.is_empty() && !active_silences.is_empty() {
+                if next.story.sources.get(&0) == active_sources.get(&0) {
+                    next.silences = active_silences;
+                }
+            }
+            for (&cid, fp) in &next.story.sources {
+                if active_sources.get(&cid) == Some(fp) {
+                    if !next.story.silences.contains_key(&cid) {
+                        if let Some(v) = active_story_silences.get(&cid) {
+                            next.story.silences.insert(cid, v.clone());
+                        }
+                    }
+                    if !next.story.changes.contains_key(&cid) {
+                        if let Some(v) = active_changes.get(&cid) {
+                            next.story.changes.insert(cid, v.clone());
+                        }
+                    }
+                    if !next.story.activity.contains_key(&cid) {
+                        if let Some(v) = active_activity.get(&cid) {
+                            next.story.activity.insert(cid, v.clone());
+                        }
+                    }
+                }
+            }
+            for c in &mut next.clips {
+                if c.waveform.is_empty() && next.story.sources.get(&c.id) == active_sources.get(&c.id)
+                {
+                    if let Some(w) = active_waveforms.get(&c.id) {
+                        c.waveform = w.clone();
+                    }
+                }
+            }
             *self = next;
         } else {
             self.cut_id = saved

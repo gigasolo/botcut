@@ -150,7 +150,7 @@ impl Studio {
                     let pinned = list(&s["line_ids"])
                         .iter()
                         .all(|id| list(&story["pinned"]).contains(id));
-                    let thumb = txt(&story["thumbs"][s["id"].to_string()]);
+                    let thumb = self.valid_thumbs.get(&s["id"].to_string());
                     let card = row()
                         .id(("shot", i))
                         .tab_index(0)
@@ -170,7 +170,7 @@ impl Studio {
                         .cursor_pointer()
                         .when(active, |d| d.bg(rgb(ACTIVE)))
                         .hover(|d| d.bg(rgb(BORDER)))
-                        .when(thumb.is_empty() || !Path::new(thumb).is_file(), |d| {
+                        .when(thumb.is_none(), |d| {
                             d.child(
                                 div()
                                     .flex()
@@ -183,9 +183,9 @@ impl Studio {
                                     .child(label(format!("Shot {}", i + 1))),
                             )
                         })
-                        .when(!thumb.is_empty() && Path::new(thumb).is_file(), |d| {
+                        .when_some(thumb.cloned(), |d, pb| {
                             d.child(
-                                img(PathBuf::from(thumb))
+                                img(pb)
                                     .w(px(72.))
                                     .h(px(44.))
                                     .flex_none()
@@ -243,12 +243,20 @@ impl Studio {
             }
             P::Transcript => {
                 body = body.child(format!(
-                    "Editing V{} · Changes save to this cut",
+                    "Editing V{} · Click words to cut or restore",
                     version(p)
                 ));
-                body = body.child(label("Select a line to edit individual words."));
+                let active_line_ids: Vec<&Value> = list(&p["timeline"])
+                    .iter()
+                    .find(|s| {
+                        self.time >= num(&s["timeline_start"])
+                            && self.time < num(&s["timeline_end"])
+                    })
+                    .map(|s| list(&s["line_ids"]).iter().collect())
+                    .unwrap_or_default();
                 for (i, l) in list(&p["lines"]).iter().enumerate() {
                     let keep = l["keep"] == true;
+                    let is_playing = active_line_ids.iter().any(|id| *id == &l["id"]);
                     body = body.child(
                         col()
                             .id(("line", i))
@@ -266,11 +274,13 @@ impl Studio {
                             .cursor_pointer()
                             .hover(|d| d.bg(rgb(BORDER)))
                             .when(!keep, |d| d.text_color(rgb(MUTED)))
+                            .when(is_playing, |d| d.border_l_2().border_color(rgb(0x8af5b4)))
                             .when(self.line == Some(i), |d| d.bg(rgb(ACTIVE)))
                             .child(label(format!(
-                                "{}   {}",
+                                "{}   {}{}",
                                 clock(num(&l["start"])),
-                                if keep { "In cut" } else { "Removed" }
+                                if keep { "In cut" } else { "Removed" },
+                                if is_playing { " · Playing" } else { "" }
                             )))
                             .child(txt(&l["text"]).to_string())
                             .on_click(cx.listener(move |s, _, _, cx| s.act(A::Line(i), cx))),
@@ -278,6 +288,7 @@ impl Studio {
                     if self.line == Some(i) && idle {
                         body = body.child(
                             row()
+                                .flex_wrap()
                                 .child(btn(
                                     cx,
                                     if keep { "Remove line" } else { "Restore line" },
@@ -287,17 +298,37 @@ impl Studio {
                                     d.child(btn(cx, "Use this take", A::Edit("take", i)))
                                 }),
                         );
+                        // Inline clickable word pills: click to cut/restore instantly, right-click to correct spelling.
+                        let mut pills = row().flex_wrap().gap_1().p_1();
                         for (j, w) in list(&l["words"]).iter().enumerate() {
-                            body = body.child(
-                                row()
-                                    .child(div().flex_1().child(txt(&w["text"]).to_string()))
-                                    .child(btn(
-                                        cx,
-                                        if w["cut"] == true { "Restore" } else { "Cut" },
-                                        A::Word(i, j),
-                                    ))
-                                    .child(btn(cx, "Correct", A::Prompt(Prompt::Correct(i, j)))),
-                            )
+                            let cut = w["cut"] == true;
+                            let word_txt = txt(&w["text"]).to_string();
+                            pills = pills.child(
+                                div()
+                                    .id(("word-pill", i * 1000 + j))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .text_size(px(13.))
+                                    .cursor_pointer()
+                                    .bg(rgb(if cut { 0x2a1f1f } else { 0x262622 }))
+                                    .text_color(rgb(if cut { 0x8d7b78 } else { TEXT }))
+                                    .when(cut, |d| d.line_through())
+                                    .hover(|d| d.bg(rgb(BORDER)))
+                                    .child(word_txt)
+                                    .on_click(cx.listener(move |s, _, _, cx| s.act(A::Word(i, j), cx)))
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |s, _, _, cx| {
+                                            s.act(A::Prompt(Prompt::Correct(i, j)), cx)
+                                        }),
+                                    ),
+                            );
+                        }
+                        if !list(&l["words"]).is_empty() {
+                            body = body
+                                .child(pills)
+                                .child(label("Click word to cut/restore · Right-click to correct spelling"));
                         }
                     }
                 }
@@ -476,7 +507,13 @@ impl Studio {
                                     .when(d["accent"] == id, |el| el.bg(rgb(ACTIVE))),
                             );
                         }
-                        body = body.child(label("Caption and title color")).child(colors);
+                        body = body
+                            .child(label("Caption and title color"))
+                            .child(colors)
+                            .child(label("Live top headline (optional)"))
+                            .child(self.field_view(4, w, cx))
+                            .child(label("Brand name (optional)"))
+                            .child(self.field_view(5, w, cx));
                         if d["redact"] != "on" {
                             body = body
                                 .child(btn(cx, "Product spellings…", A::Prompt(Prompt::Terms)))
@@ -507,9 +544,10 @@ impl Studio {
                                     "Save up to three distinct cuts. The first opens here.",
                                 ))
                             }
-                            let mut r = row();
+                            let mut r = row().flex_wrap();
                             for (id, name) in [
                                 ("local", "Local"),
+                                ("vision", "Vision AI"),
                                 ("auto", "Auto"),
                                 ("huey", "Huey"),
                                 ("duey", "Duey"),
@@ -520,7 +558,7 @@ impl Studio {
                                 );
                             }
                             body = body
-                                .child(label("Local editor or Qwen4 on the tailnet"))
+                                .child(label("AI director (Local, Vision VLM, or Qwen4)"))
                                 .child(r);
                             let on = d["review"] == "on";
                             body = body.child(
@@ -756,16 +794,17 @@ impl Studio {
             }
             P::Keys => {
                 for s in [
-                    "Space    Play or pause",
-                    "←  →    Seek two seconds",
-                    "C    Captions",
-                    "M    Mute",
+                    "Space / K    Play or pause",
+                    "←  →    Seek ±2s (Shift ±0.1s)",
+                    ",  .    Step ±0.1s · H / L ±5s",
+                    "P / Del    Pin or remove moment",
+                    "V    Quick A/B toggle compare version",
+                    "C    Captions · M    Mute",
                     "F    Studio / Focus / Clean",
-                    "J    Safe areas",
+                    "J    Guides (16:9 / 9:16 / 1:1)",
                     "Esc    Return to Studio",
                     "Ctrl Z / Y    Undo / Redo",
-                    "Ctrl O    Open",
-                    "Ctrl E    Export",
+                    "Ctrl O / E    Open / Export",
                 ] {
                     body = body.child(s)
                 }
@@ -789,6 +828,20 @@ impl Studio {
                     .overflow_y_scroll()
                     .child(body.flex_none()),
             )
+            .when(self.panel == P::Moments && !p.is_null() && idle, |rail| {
+                // Persistent AI-first quick Ask bar right inside Moments: press Enter to apply immediately.
+                rail.child(
+                    col()
+                        .flex_none()
+                        .gap_1()
+                        .px_3()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(rgb(BORDER))
+                        .child(label("Ask BotCut · Enter to create cut"))
+                        .child(self.field_view(3, w, cx)),
+                )
+            })
             .when(self.panel == P::Brief && idle, |rail| {
                 let d = &self.draft;
                 let action = if self.asking {"Create requested cut"} else if d["mode"] != "cleanup" && d["strategy"] == "all" {
@@ -919,7 +972,7 @@ impl Studio {
                     d = d.child(btn(cx, "Change worker", A::ChangeWorker))
                 }
             }
-            if self.output.as_ref().is_some_and(|p| p.is_dir()) {
+            if self.output.is_some() && self.output_is_dir {
                 d = d.child(btn(cx, "Open campaign", A::Show(false)));
             } else if self.output.is_some() {
                 d = d.child(btn(cx, "Play export", A::Show(true))).child(btn(
@@ -1061,50 +1114,141 @@ impl Render for Studio {
                 .flex()
                 .items_center()
                 .justify_center();
-            if self.guides && self.mode != 2 {
+            // Live Swiss Top Editorial Headline / Brand Bar preview (matches MP4 export 1:1)
+            let headline = txt(&self.p["story"]["headline"]).trim();
+            let brand_name = txt(&self.p["story"]["brand_name"]).trim();
+            if (!headline.is_empty() || !brand_name.is_empty()) && h > 40. {
+                let bar_h = (h * 0.068).max(20.);
+                let font_px = (bar_h * 0.48).clamp(11., 28.);
                 overlay = overlay.child(
-                    div()
+                    row()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h(px(bar_h))
+                        .px_3()
+                        .bg(rgba(0x0d0d0fee))
+                        .text_size(px(font_px))
+                        .when(!brand_name.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .child(brand_name.to_string()),
+                            )
+                        })
+                        .child(div().flex_1())
+                        .when(!headline.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_color(rgb(0xe8e8ec))
+                                    .child(headline.to_string()),
+                            )
+                        }),
+                );
+            }
+            if self.guides > 0 && self.mode != 2 {
+                let guide_el = match self.guides {
+                    1 => div()
                         .absolute()
                         .top(relative(0.1))
                         .left(relative(0.1))
                         .size(relative(0.8))
                         .border_1()
-                        .border_color(rgba(0xffffff88)),
-                )
+                        .border_color(rgba(0xffffff88))
+                        .child(label("16:9 safe").p_1()),
+                    2 => {
+                        // 9:16 vertical crop overlay centered on preview
+                        let vw = (h * 9. / 16.).min(h * aspect);
+                        div()
+                            .absolute()
+                            .w(px(vw))
+                            .h(px(h))
+                            .border_1()
+                            .border_color(rgba(0x8af5b4bb))
+                            .child(label("9:16 vertical").p_1())
+                    }
+                    _ => {
+                        // 1:1 square crop overlay centered on preview
+                        let sw = h.min(h * aspect);
+                        div()
+                            .absolute()
+                            .w(px(sw))
+                            .h(px(h))
+                            .border_1()
+                            .border_color(rgba(0x8de3ffbb))
+                            .child(label("1:1 square").p_1())
+                    }
+                };
+                overlay = overlay.child(guide_el);
+            }
+            if self.mode == 2 {
+                overlay = overlay.child(
+                    div()
+                        .absolute()
+                        .top_2()
+                        .right_2()
+                        .bg(rgba(0x121210aa))
+                        .rounded_md()
+                        .child(btn(cx, "Exit Clean (Esc)", A::Focus)),
+                );
             }
             if self.caption {
                 let style = txt(&self.p["story"]["caption_style"]);
-                let key = if style == "words" {
-                    "word_cues"
-                } else {
-                    "cues"
+                let bold = matches!(style, "bold" | "words");
+                let cap_px = (h * if bold { 0.052 } else { 0.044 }).clamp(12., 34.);
+                let accent_hex = match txt(&self.p["story"]["accent"]) {
+                    "mint" => 0x8af5b4,
+                    "sky" => 0x8de3ff,
+                    "gold" => 0xffd500,
+                    _ if bold => 0xffd500,
+                    _ => 0xffffff,
                 };
-                if let Some(cue) = list(&self.p["story"][key])
+                if let Some(cue) = list(&self.p["story"]["cues"])
                     .iter()
                     .find(|c| num(&c["start"]) <= self.time && num(&c["end"]) > self.time)
                 {
-                    overlay = overlay.child(
-                        div()
-                            .absolute()
-                            .bottom(relative(0.1))
-                            .max_w(relative(0.85))
-                            .px_2()
-                            .bg(rgba(0x000000cc))
-                            .text_size(px(19.))
-                            .when(matches!(style, "bold" | "words"), |el| {
-                                el.text_color(rgb(0xffd500))
-                                    .text_size(px(23.))
-                                    .font_weight(FontWeight::BOLD)
-                            })
-                            .text_color(rgb(match txt(&self.p["story"]["accent"]) {
-                                "mint" => 0x8af5b4,
-                                "sky" => 0x8de3ff,
-                                "gold" => 0xffd500,
-                                _ if matches!(style, "bold" | "words") => 0xffd500,
-                                _ => 0xffffff,
-                            }))
-                            .child(txt(&cue["text"]).to_owned()),
-                    )
+                    let active_word = if style == "words" {
+                        list(&self.p["story"]["word_cues"])
+                            .iter()
+                            .find(|w| num(&w["start"]) <= self.time && num(&w["end"]) > self.time)
+                            .map(|w| txt(&w["text"]))
+                    } else {
+                        None
+                    };
+                    let mut cap_box = row()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap_1()
+                        .absolute()
+                        .bottom(relative(if !headline.is_empty() || !brand_name.is_empty() {
+                            0.04
+                        } else {
+                            0.08
+                        }))
+                        .max_w(relative(0.86))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgba(0x0d0d0fcc))
+                        .text_size(px(cap_px))
+                        .font_weight(FontWeight::BOLD);
+                    if let Some(aw) = active_word {
+                        for tok in txt(&cue["text"]).split_whitespace() {
+                            let is_active = tok.eq_ignore_ascii_case(aw);
+                            cap_box = cap_box.child(
+                                div()
+                                    .text_color(rgb(if is_active { accent_hex } else { 0xffffff }))
+                                    .child(tok.to_string()),
+                            );
+                        }
+                    } else {
+                        cap_box = cap_box
+                            .text_color(rgb(accent_hex))
+                            .child(txt(&cue["text"]).to_owned());
+                    }
+                    overlay = overlay.child(cap_box);
                 }
             }
             picture = picture.child(overlay);
@@ -1128,30 +1272,95 @@ impl Render for Studio {
         preview = preview.child(picture);
         if loaded && self.mode != 2 {
             let len = duration(&self.p).max(0.001);
-            let mut track = div().relative().w_full().h(px(6.)).bg(rgb(BORDER)).child(
-                div()
-                    .h_full()
-                    .w(relative((self.time / len).min(1.) as f32))
-                    .bg(rgb(0x7393ff)),
-            );
-            for s in list(&self.p["timeline"]) {
+            let timeline_shots = list(&self.p["timeline"]);
+            let mut track = div()
+                .relative()
+                .w_full()
+                .h(px(22.))
+                .rounded_sm()
+                .overflow_hidden()
+                .bg(rgb(0x1f1f1b));
+            for (idx, s) in timeline_shots.iter().enumerate() {
+                let start = num(&s["timeline_start"]);
+                let end = num(&s["timeline_end"]);
+                let is_active = self.time >= start && self.time < end;
+                let is_selected = self.selected == Some(idx);
+                let is_broll = txt(&s["kind"]) == "broll";
+                let seg_bg = if is_selected {
+                    0x2b416c
+                } else if is_active {
+                    0x26344d
+                } else if is_broll {
+                    0x24362c
+                } else {
+                    0x2d2d28
+                };
+                let left_frac = (start / len).clamp(0., 1.) as f32;
+                let width_frac = ((end - start) / len).clamp(0.004, 1.) as f32;
                 track = track.child(
                     div()
                         .absolute()
                         .top_0()
-                        .left(relative((num(&s["timeline_start"]) / len) as f32))
+                        .left(relative(left_frac))
+                        .w(relative(width_frac))
+                        .h_full()
+                        .bg(rgb(seg_bg))
+                        .border_r_1()
+                        .border_color(rgb(BASE))
+                        .px_1()
+                        .flex()
+                        .items_center()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgb(if is_active { TEXT } else { MUTED }))
+                                .truncate()
+                                .child(format!("{} · {:.1}s", idx + 1, end - start)),
+                        ),
+                );
+            }
+            // Played progress tint + crisp playhead needle
+            track = track
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .h_full()
+                        .w(relative((self.time / len).clamp(0., 1.) as f32))
+                        .bg(rgba(0x7393ff26)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(relative((self.time / len).clamp(0., 1.) as f32))
                         .w(px(2.))
                         .h_full()
-                        .bg(rgb(BASE)),
-                )
-            }
+                        .bg(rgb(0x7393ff)),
+                );
+            let sb = self.scrub_bounds;
             let position = move |x: Pixels| {
-                ((f32::from(x) - 12.) / (width - 24.).max(1.)).clamp(0., 1.) as f64 * len
+                let (origin_x, track_w) = if f32::from(sb.size.width) > 10. {
+                    (f32::from(sb.origin.x), f32::from(sb.size.width))
+                } else {
+                    (12., (width - 24.).max(1.))
+                };
+                ((f32::from(x) - origin_x) / track_w.max(1.)).clamp(0., 1.) as f64 * len
             };
+            let scrub_view = cx.entity().downgrade();
             let scrub = div()
                 .px_3()
-                .py_2()
+                .py_1p5()
                 .cursor_pointer()
+                .on_children_prepainted(move |bounds, _, cx| {
+                    if let Some(first) = bounds.first().copied() {
+                        let _ = scrub_view.update(cx, |v, _| {
+                            v.scrub_bounds = first;
+                        });
+                    }
+                })
                 .child(track)
                 .on_mouse_down(
                     MouseButton::Left,

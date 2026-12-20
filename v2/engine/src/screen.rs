@@ -144,39 +144,96 @@ fn require_dominant_activity() {
     pts[1][1] = 0.1;
     assert!(activity_focus(&pts, 0., 6.).is_none());
 }
+// Frame action AND its bounded resulting UI together when possible;
+// fall back to full screen only if the combined changed area exceeds 72% of the frame.
+fn region_focus(regions: &[[f64; 5]], start: f64, end: f64) -> Option<(f64, f64, f64)> {
+    if end - start < 1.2 {
+        return None;
+    }
+    let local: Vec<[f64; 5]> = regions
+        .iter()
+        .copied()
+        .filter(|r| r[0] >= start && r[0] < end)
+        .collect();
+    if local.len() < 2 {
+        return None;
+    }
+    let mut min_x = 1.0f64;
+    let mut min_y = 1.0f64;
+    let mut max_x = 0.0f64;
+    let mut max_y = 0.0f64;
+    for &[_, cx, cy, bw, bh] in &local {
+        min_x = min_x.min((cx - bw * 0.5).max(0.0));
+        max_x = max_x.max((cx + bw * 0.5).min(1.0));
+        min_y = min_y.min((cy - bh * 0.5).max(0.0));
+        max_y = max_y.max((cy + bh * 0.5).min(1.0));
+    }
+    let span_w = max_x - min_x;
+    let span_h = max_y - min_y;
+    if span_w <= 0.01 || span_h <= 0.01 || span_w > 0.72 || span_h > 0.72 {
+        return None;
+    }
+    let cx = ((min_x + max_x) * 0.5).clamp(0.15, 0.85);
+    let cy = ((min_y + max_y) * 0.5).clamp(0.15, 0.70);
+    // Tighter bounded actions get slightly closer framing (up to 1.28x); wider dialogs hold at 1.16x.
+    let zoom = (0.85 / span_w.max(span_h).max(0.66)).clamp(1.16, 1.28);
+    Some((cx, cy, zoom))
+}
+
 pub fn frame(p: &mut Project) {
     let screen = &p.story.screen;
-    if !screen.frame && !screen.redact {
+    if !screen.frame && !screen.redact && p.story.vlm_focus.is_empty() {
         return;
     }
     for s in &mut p.timeline {
         s.zoom = 1.;
         let id = s.video_clip_id;
-        if screen.redact
-            || !screen.frame
-            || s.kind != "main"
-            || s.line_ids.iter().any(|l| p.story.pinned.contains(l))
+        if screen.redact || s.kind != "main" {
+            continue;
+        }
+        // Vision director focus hints take priority when present on a shot.
+        if let Some(&[vx, vy, vz]) = s
+            .line_ids
+            .iter()
+            .find_map(|lid| p.story.vlm_focus.get(lid))
         {
+            if vz > 1.01 {
+                s.zoom = vz.clamp(1.0, 1.40);
+                s.eye_x = vx.clamp(0.15, 0.85);
+                s.eye_y = vy.clamp(0.15, 0.70);
+                continue;
+            }
+        }
+        if !screen.frame || s.line_ids.iter().any(|l| p.story.pinned.contains(l)) {
             continue;
         }
         let explicit = screen.pointer.get(&id);
-        if explicit.is_none()
-            && p.story
-                .changes
-                .get(&id)
-                .is_some_and(|v| v.iter().any(|&t| t >= s.video_start && t < s.video_end))
-        {
+        if let Some(pts) = explicit {
+            if let Some((x, y)) = focus(pts, s.video_start, s.video_end) {
+                s.zoom = 1.18;
+                s.eye_x = x;
+                s.eye_y = y;
+            }
             continue;
         }
-        if let Some((x, y)) = match explicit {
-            Some(pts) => focus(pts, s.video_start, s.video_end),
-            None => p
-                .story
-                .activity
-                .get(&id)
-                .and_then(|pts| activity_focus(pts, s.video_start, s.video_end)),
-        } {
+        // Prefer crisp 1.18x on stable localized controls; fall back to bounded action+result
+        // region union (no longer vetoed by screen changes!) when dialogs/UI results expand.
+        if let Some((x, y)) = p
+            .story
+            .activity
+            .get(&id)
+            .and_then(|pts| activity_focus(pts, s.video_start, s.video_end))
+        {
             s.zoom = 1.18;
+            s.eye_x = x;
+            s.eye_y = y;
+        } else if let Some((x, y, z)) = p
+            .story
+            .regions
+            .get(&id)
+            .and_then(|r| region_focus(r, s.video_start, s.video_end))
+        {
+            s.zoom = z;
             s.eye_x = x;
             s.eye_y = y;
         }
@@ -356,6 +413,7 @@ pub fn prepare(p: &mut Project) -> Result<(), String> {
     let mut scans = ranges(p)?;
     let total: usize = scans.values().map(|v| v.samples).sum();
     let mut done = 0;
+    let mut jobs = Vec::new();
     for s in &p.timeline {
         let scan = scans.get_mut(&s.id).unwrap();
         if let Some(old) = p.story.screen.scans.get(&s.id).filter(|v| v.matches(scan)) {
@@ -363,19 +421,71 @@ pub fn prepare(p: &mut Project) -> Result<(), String> {
             done += scan.samples;
             continue;
         }
+        let clip = p.clip_by_id(s.video_clip_id).ok_or("Missing source")?.clone();
         for i in 0..scan.samples {
-            events::emit("scan", "Checking screen samples", done, total);
             let t = s.video_start
                 + (s.video_end - s.video_start) * (i as f64 + 0.5) / scan.samples as f64;
-            for rect in sample(p.clip_by_id(s.video_clip_id).ok_or("Missing source")?, t)? {
+            jobs.push((s.id, clip.clone(), t));
+        }
+    }
+    if !jobs.is_empty() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+        let queue = Arc::new(Mutex::new(jobs));
+        let found: Arc<Mutex<Vec<(usize, Vec<[u32; 4]>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let err_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let progress = Arc::new(AtomicUsize::new(done));
+        let workers = 4.min(queue.lock().unwrap().len());
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let q = queue.clone();
+            let f = found.clone();
+            let e = err_slot.clone();
+            let prog = progress.clone();
+            handles.push(std::thread::spawn(move || loop {
+                if e.lock().unwrap().is_some() {
+                    break;
+                }
+                let next = q.lock().unwrap().pop();
+                let Some((shot_id, clip, t)) = next else {
+                    break;
+                };
+                match sample(&clip, t) {
+                    Ok(rects) => {
+                        let c = prog.fetch_add(1, Ordering::Relaxed) + 1;
+                        events::emit("scan", "Checking screen samples", c, total);
+                        if !rects.is_empty() {
+                            f.lock().unwrap().push((shot_id, rects));
+                        }
+                    }
+                    Err(err) => {
+                        let mut eg = e.lock().unwrap();
+                        if eg.is_none() {
+                            *eg = Some(err);
+                        }
+                        break;
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+        if let Some(err) = err_slot.lock().unwrap().take() {
+            return Err(err);
+        }
+        for (shot_id, rects) in found.lock().unwrap().drain(..) {
+            let scan = scans.get_mut(&shot_id).unwrap();
+            for rect in rects {
                 if !scan.boxes.contains(&rect) {
-                    scan.boxes.push(rect)
+                    scan.boxes.push(rect);
                 }
                 if scan.boxes.len() > 128 {
                     return Err("Too many private regions. Remove the sensitive shot.".into());
                 }
             }
-            done += 1;
         }
     }
     let count: usize = scans.values().map(|v| v.boxes.len()).sum();

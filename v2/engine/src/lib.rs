@@ -1047,6 +1047,16 @@ fn cmd_play(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Spawn a quiet background VA-API seek proxy build for HD/4K clips when not yet cached.
+pub fn spawn_auto_proxy(src_path: PathBuf, duration: f64, source_key: String, cache: PathBuf) {
+    if cache.join(format!("proxy-{source_key}.mp4")).is_file() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = preview::build_clip_proxy(&src_path, duration, &source_key, &cache);
+    });
+}
+
 /// Verify a project file and its source media fingerprints in-process.
 pub fn verify_project(path: &Path) -> Result<(), String> {
     let mut p = Project::load(path)?;

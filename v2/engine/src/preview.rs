@@ -2,6 +2,109 @@
 use crate::{edl::Project, events, media, storage, story};
 use std::{fs, path::Path, process::Command};
 
+/// Build a 960px VA-API (or CPU fallback) seek proxy atomically into `cache` for a single clip
+/// without taking a project lock, safe to run in the background right after project load/ingest.
+pub fn build_clip_proxy(src_path: &Path, duration: f64, source_key: &str, cache: &Path) -> bool {
+    if source_key.len() != 64 || !src_path.is_file() || fs::create_dir_all(cache).is_err() {
+        return false;
+    }
+    let dest = cache.join(format!("proxy-{source_key}.mp4"));
+    if dest.is_file() {
+        return true;
+    }
+    let Ok(temp) = tempfile::Builder::new().suffix(".mp4").tempfile_in(cache) else {
+        return false;
+    };
+    let vaapi_ok = if Path::new("/dev/dri/renderD128").exists() {
+        Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-vaapi_device",
+                "/dev/dri/renderD128",
+                "-hwaccel",
+                "vaapi",
+                "-hwaccel_output_format",
+                "vaapi",
+                "-i",
+            ])
+            .arg(src_path)
+            .args([
+                "-map",
+                "0:V:0",
+                "-an",
+                "-vf",
+                "scale_vaapi=w=960:h=-2:format=nv12",
+                "-fps_mode",
+                "passthrough",
+                "-c:v",
+                "h264_vaapi",
+                "-qp",
+                "22",
+                "-g",
+                "12",
+                "-bf",
+                "0",
+            ])
+            .arg(temp.path())
+            .status()
+            .is_ok_and(|s| s.success())
+    } else {
+        false
+    };
+    let ok = vaapi_ok
+        || Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-threads",
+                "2",
+                "-i",
+            ])
+            .arg(src_path)
+            .args([
+                "-map",
+                "0:V:0",
+                "-an",
+                "-vf",
+                "scale=960:-2:flags=fast_bilinear,setsar=1",
+                "-fps_mode",
+                "passthrough",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "2",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "21",
+                "-g",
+                "12",
+                "-bf",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(temp.path())
+            .status()
+            .is_ok_and(|s| s.success());
+    if !ok {
+        return false;
+    }
+    if media::probe(temp.path())
+        .map(|p| (p.duration - duration).abs() <= 0.15)
+        .unwrap_or(false)
+    {
+        let _ = temp.persist_noclobber(&dest);
+        return dest.is_file();
+    }
+    false
+}
+
 pub fn prepare(args: &[String]) -> Result<(), String> {
     let path = super::abs_path(Path::new(args.first().ok_or("Expected project")?));
     let (cache, _lock) = storage::workspace(&path)?;

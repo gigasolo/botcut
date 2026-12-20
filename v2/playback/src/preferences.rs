@@ -33,6 +33,57 @@ fn path() -> PathBuf {
         });
     root.join("botcut/preferences.json")
 }
+#[derive(Clone, Debug)]
+pub struct DraftEntry {
+    pub name: String,
+    pub status: String,
+    pub path: Option<PathBuf>,
+    pub detail: String,
+}
+
+pub fn scan_drafts() -> Vec<DraftEntry> {
+    let dir = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+        .join("Videos/BotCut/Drafts");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    let mut seen_edls = std::collections::HashSet::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if fname.ends_with(".edl.json") {
+            let label = fname.strip_suffix(".edl.json").unwrap_or(&fname).to_string();
+            seen_edls.insert(label.clone());
+            out.push(DraftEntry {
+                name: label,
+                status: "Ready".into(),
+                path: Some(p),
+                detail: "Click to review and export".into(),
+            });
+        } else if fname.ends_with(".error.log") {
+            let detail = fs::read_to_string(&p)
+                .unwrap_or_default()
+                .lines()
+                .next()
+                .unwrap_or("Draft failed")
+                .chars()
+                .take(80)
+                .collect();
+            let stem = fname.strip_suffix(".error.log").unwrap_or(&fname).to_string();
+            out.push(DraftEntry {
+                name: stem.chars().take(12).collect(),
+                status: "Failed".into(),
+                path: None,
+                detail,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.status.cmp(&b.status).then_with(|| a.name.cmp(&b.name)));
+    out.truncate(8);
+    out
+}
+
 pub fn read() -> Value {
     fs::read(path())
         .ok()
@@ -89,6 +140,41 @@ impl Studio {
     }
     pub fn current_vote(&self) -> Option<bool> {
         self.preferences["votes"][self.vote_key()]["accepted"].as_bool()
+    }
+    pub fn default_ranker(&self) -> &str {
+        self.preferences["default_ranker"]
+            .as_str()
+            .filter(|s| matches!(*s, "local" | "auto" | "huey" | "duey" | "vision"))
+            .unwrap_or("local")
+    }
+    pub fn set_default_ranker(&mut self, ranker: &str) -> Result<()> {
+        let mut data = read();
+        data["default_ranker"] = json!(ranker);
+        save(&data)?;
+        self.preferences = data;
+        if !self.p.is_null() {
+            self.draft["ranker"] = json!(ranker);
+        }
+        self.message = format!("Default AI director set to {ranker}");
+        Ok(())
+    }
+    pub fn record_recent(&mut self, project: &std::path::Path) {
+        let s = project.display().to_string();
+        if s.is_empty() || s.starts_with("/tmp/") {
+            return;
+        }
+        let mut recents: Vec<String> = list(&self.preferences["recents"])
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .filter(|p| p != &s && std::path::Path::new(p).is_file())
+            .collect();
+        recents.insert(0, s);
+        recents.truncate(8);
+        self.preferences["recents"] = json!(recents);
+        let data = self.preferences.clone();
+        std::thread::spawn(move || {
+            let _ = save(&data);
+        });
     }
     pub fn can_suggest(&self) -> bool {
         suggestion(&self.preferences).is_some()

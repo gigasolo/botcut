@@ -584,7 +584,7 @@ pub fn auto_lay_broll(project: &mut Project) -> usize {
         // Find the next beat long enough to cover this line
         if let Some(rel) = beats[beat_cursor..]
             .iter()
-            .position(|b| (b.end - b.start) >= dur - 0.05)
+            .position(|b| (b.end - b.start) >= dur)
         {
             let beat = &beats[beat_cursor + rel];
             project.lines[idx].broll_beat_id = beat.id as i64;

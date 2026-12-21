@@ -128,6 +128,33 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
     })
 }
 
+/// Probe an audio-only or video-with-audio file and return its positive duration in seconds.
+pub fn probe_audio_duration(path: &Path) -> Result<f64, String> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=duration:format=duration",
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("Failed to run ffprobe: {e}"))?;
+    if !out.status.success() {
+        return Err("Choose an audio or video file with sound.".into());
+    }
+    let dur = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse::<f64>().ok())
+        .find(|d| d.is_finite() && *d > 0.05)
+        .ok_or_else(|| "Choose an audio or video file with sound.".to_string())?;
+    Ok(dur)
+}
+
 pub fn detect_vaapi() -> GpuInfo {
     let dev = "/dev/dri/renderD128";
     if !Path::new(dev).exists() {

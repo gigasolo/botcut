@@ -141,6 +141,44 @@ impl Studio {
                 if !txt(&story["summary"]).is_empty() {
                     body = body.child(label(txt(&story["summary"]).to_owned()));
                 }
+                let music_name = Path::new(txt(&p["music_path"]))
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let broll_count = list(&p["clips"])
+                    .iter()
+                    .filter(|c| c["role"] == "broll")
+                    .count();
+                if idle {
+                    let mut media_row = row().flex_wrap().child(btn(
+                        cx,
+                        if broll_count > 0 {
+                            format!("Add B-roll… ({broll_count})")
+                        } else {
+                            "Add B-roll…".into()
+                        },
+                        A::Prompt(Prompt::Broll),
+                    ));
+                    if music_name.is_empty() {
+                        media_row = media_row.child(btn(
+                            cx,
+                            "Add music…",
+                            A::Prompt(Prompt::Music),
+                        ));
+                    } else {
+                        media_row = media_row
+                            .child(btn(cx, "Change music…", A::Prompt(Prompt::Music)))
+                            .child(btn(cx, "Remove music", A::ClearMusic));
+                    }
+                    body = body.child(media_row);
+                }
+                if !music_name.is_empty() {
+                    body = body.child(label(format!(
+                        "Music · {} (auto-ducked under speech)",
+                        clip(&music_name, 36)
+                    )));
+                }
                 for warning in list(&story["warnings"]) {
                     body = body.child(label(txt(warning).to_string()))
                 }
@@ -532,6 +570,32 @@ impl Studio {
                         body = body
                             .child(label("Caption and title color"))
                             .child(colors)
+                            .child(label("Background music (auto-ducked under speech)"));
+                        let music_name = Path::new(txt(&p["music_path"]))
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if music_name.is_empty() {
+                            body = body.child(btn(
+                                cx,
+                                "Add music…",
+                                A::Prompt(Prompt::Music),
+                            ));
+                        } else {
+                            body = body
+                                .child(label(clip(&music_name, 42)))
+                                .child(
+                                    row()
+                                        .child(btn(
+                                            cx,
+                                            "Change music…",
+                                            A::Prompt(Prompt::Music),
+                                        ))
+                                        .child(btn(cx, "Remove music", A::ClearMusic)),
+                                );
+                        }
+                        body = body
                             .child(label("Live top headline (optional)"))
                             .child(self.field_view(4, w, cx))
                             .child(label("Brand name (optional)"))

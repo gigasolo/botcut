@@ -2,6 +2,13 @@
 
 User-facing changes in this fork. Dates are the days the work landed on `master`.
 
+## 2026-12-21 · Default AI director wiring, Music & B-roll in studio, and automatic cache hygiene
+
+- **Default AI director on import:** Wired Settings → **Default AI director** into new recording imports (`ingest --ranker …`) and allowed explicit Vision AI ingests to carry `XAI_API_KEY` while keeping campaign and local jobs isolated.
+- **Music & B-roll directly in GPUI Studio:** Added `direct --music <file|''>` and `direct --broll <file>` in the engine plus **Add B-roll…**, **Add music…**, **Change music…**, and **Remove music** controls in Moments and Edit brief → Audio & captions so RMS sidechain music ducking and automatic interior B-roll placement are one click away.
+- **Automatic LRU cache eviction:** Added `storage::prune_cache()` after preview builds and exports to prune unreferenced render spans, stale preview mixes, and old dissolve holds beyond 1.5 GB or 7 days while strictly protecting active cut assets, saved-cut previews, and source proxies.
+- **Updated docs and desktop install:** Refreshed `v2/SCHEMA.md` and reinstalled `~/.local/bin/botcut-v2` and `~/.local/bin/botcut-watch` pointing at the release binaries.
+
 ## 2026-12-20 · Sprint A & B · Animated studio framing, visual craft, and direct GPUI editing
 
 - **Animated zoom, Demo studio bezel, and live dissolves:** Replaced flat static crops with cubic ease-in/hold/ease-out animated zoom, added automatic HD/4K Demo studio matte framing with a subtle bezel and dedicated bottom caption band (zero toolbar collision), upgraded dissolves to blend live-motion outgoing tails instead of frozen JPEGs, and wired 250 ms L-cuts on safe multi-cam transitions.

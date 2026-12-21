@@ -600,6 +600,43 @@ fi
                               "-vf", "scale=1:1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
         self.assertGreater(pixel[2], 220)
 
+    def test_direct_music_and_broll(self):
+        src = self.source(440)
+        broll = self.source(880)
+        music = self.dir / "bed.wav"
+        self.run_tool("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=220:duration=6",
+                      "-ar", "48000", "-ac", "2", music)
+        (self.dir / "words.json").write_text(json.dumps({"segments": [
+            {"start": 0.5, "end": 2.2, "text": "Open the workspace and pick a camera."},
+            {"start": 2.5, "end": 4.2, "text": "Switch layouts cleanly during the stream."},
+            {"start": 4.4, "end": 5.6, "text": "Your viewers see the change immediately."},
+        ]}))
+        edl = self.dir / "media_tools.edl.json"
+        self.run_tool(ENGINE, "ingest", src, "--mode", "cleanup", "--transcript", "words.json", "--out", edl)
+        before = json.loads(edl.read_text())
+
+        # Attach background music and verify preview audio regenerates with music_source
+        self.run_tool(ENGINE, "direct", edl, "--music", music)
+        with_music = json.loads(edl.read_text())
+        self.assertTrue(with_music["music_path"].endswith("bed.wav"))
+        self.assertTrue(with_music["story"]["music_source"])
+        self.assertNotEqual(with_music["preview_audio"], before["preview_audio"])
+        self.assertEqual(with_music["timeline"], before["timeline"])
+
+        # Remove background music and verify preview audio returns cleanly
+        self.run_tool(ENGINE, "direct", edl, "--music", "")
+        no_music = json.loads(edl.read_text())
+        self.assertEqual(no_music["music_path"], "")
+        self.assertEqual(no_music["story"]["music_source"], "")
+        self.assertEqual(no_music["preview_audio"], before["preview_audio"])
+
+        # Attach B-roll clip and verify beats are sliced and auto-placed
+        self.run_tool(ENGINE, "direct", edl, "--broll", broll)
+        with_broll = json.loads(edl.read_text())
+        self.assertTrue(any(c["role"] == "broll" for c in with_broll["clips"]))
+        self.assertGreater(len(with_broll["broll_beats"]), 0)
+        self.assertTrue(any(s["kind"] == "broll" for s in with_broll["timeline"]))
+
 
 if __name__ == "__main__":
     unittest.main()

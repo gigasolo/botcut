@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Remove per-user BotCut and legacy BotCut v2 launchers, desktop entries, and icons.
+set -euo pipefail
+
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+app="$data/applications"
+icons="$data/icons/hicolor/scalable/apps"
+bin_dir="$HOME/.local/bin"
+
+for link in "$bin_dir/botcut" "$bin_dir/botcut-v2" "$bin_dir/botcut-watch"; do
+    if [[ -L "$link" ]]; then
+        rm -f "$link"
+        echo "Removed $link"
+    fi
+done
+
+for f in "$app/botcut.desktop" "$app/botcut-v2.desktop" "$icons/botcut.svg" "$icons/botcut-v2.svg"; do
+    if [[ -e "$f" || -L "$f" ]]; then
+        rm -f "$f"
+        echo "Removed $f"
+    fi
+done
+
+if command -v update-desktop-database >/dev/null 2>&1 && [[ -d "$app" ]]; then
+    update-desktop-database "$app"
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -d "$data/icons/hicolor" ]]; then
+    gtk-update-icon-cache -q -t -f "$data/icons/hicolor" || true
+fi

@@ -1,15 +1,7 @@
-#!/usr/bin/env sh
-set -eu
+#!/usr/bin/env bash
+# Build release BotCut binaries and install the desktop launcher and CLI symlinks.
+set -euo pipefail
 
-ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-PKGBUILD_DIR="$ROOT/pkgbuild"
-
-if ! command -v makepkg >/dev/null 2>&1; then
-  echo "makepkg is required to build and install the Arch package." >&2
-  exit 1
-fi
-
-"$ROOT/bin/build"
-
-cd "$PKGBUILD_DIR"
-exec makepkg -fsi "$@"
+ROOT="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
+"$ROOT/v2/bin/build"
+exec "$ROOT/v2/bin/install-desktop"

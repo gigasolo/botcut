@@ -20,7 +20,7 @@ v2/bin/run
 v2/bin/run "$HOME/Videos/GigaStream Quick Overview.mp4"
 ```
 
-The desktop creates projects beside the first input. Reopen the resulting `.edl.json` with the same command. Keep the original recordings in place. To use the companion GigaStreamer change, run `v2/bin/install-desktop` after building (adds **BotCut v2** and `~/.local/bin/botcut-v2`) and build GigaStreamer with its GUI feature. Press X on a finished recording or choose **Cut in BotCut**. Omacut remains the fallback when BotCut is unavailable.
+The desktop creates projects beside the first input. Reopen the resulting `.edl.json` with the same command. Keep the original recordings in place. Run `bin/install` (or `v2/bin/build` followed by `v2/bin/install-desktop`) to install **BotCut** (`~/.local/bin/botcut`, `~/.local/bin/botcut-watch`, and `~/.local/share/applications/botcut.desktop`); run `bin/uninstall` to remove it. Press X on a finished recording in GigaStreamer or choose **Cut in BotCut**. Omacut remains the fallback when BotCut is unavailable.
 
 ## Speech and selection
 

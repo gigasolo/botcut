@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Uninstall per-user BotCut launchers, desktop entries, and icons.
+set -euo pipefail
+
+ROOT="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
+exec "$ROOT/v2/bin/uninstall-desktop"

@@ -2,6 +2,12 @@
 
 User-facing changes in this fork. Dates are the days the work landed on `master`.
 
+## 2026-12-21 · 1080p Lanczos preview, export-parity overlays, and Vellum & Ink UX polish
+
+- **1080p Lanczos preview & HD seek proxies:** Removed the hardcoded `960px` preview decode cap and 2-tap bilinear scaler in favor of 1:1 passthrough up to `1920px` with Lanczos `videoscale`, upgraded seek proxies to `1080p` (`proxy-hd-*.mp4`, VA-API QP 18 / CPU Lanczos CRF 18) auto-built only for `>1920px` sources with in-flight deduplication, pre-warmed standby decoders across non-contiguous same-file cuts, cached dissolve stills across loops, replaced per-pixel 64-bit divisions in black fades with fast integer scaling, and tightened playback frame polling to `8 ms`.
+- **Export-parity preview overlays:** Added the Demo Studio Frame `#0D0D0F` matte canvas + `1px` bezel to the live preview (auto-disabled when redacting so mask coordinates stay 1:1), switched `Words` karaoke preview to index-based highlighting (holding across inter-word gaps), centered headlines when brand name is empty, and matched aspect-aware caption bottom margins.
+- **Professional Vellum & Ink GPUI UX polish:** Unified dark tokens and centered button tiers (`primary`, `secondary`, `danger`, `pill_active`), equal-height Home cards with stripped/truncated recent names, header dividers and active panel states, segmented workspace tabs (`Moments | Transcript | Edit brief`), 3-tab Brief sub-navigation (`Brief | Audio & captions | Options`) with segmented option tracks, sticky `Save V… as MP4…` Export footer, non-wrapping single-row Transport bar with `JetBrains Mono` timecode + `Guides` toggle + tight `<440px` tier, recessed Moment action tray, inline `Apply` button on the Ask bar, dimmed removed-line word pills, Settings section cards, card-wrapped confirmation/prompt modals, floating canvas `Mask mode` pill banner, `kbd` chip Shortcuts panel, and hover timecode clearing on mouse exit.
+
 ## 2026-12-21 · Default AI director wiring, Music & B-roll in studio, and automatic cache hygiene
 
 - **Default AI director on import:** Wired Settings → **Default AI director** into new recording imports (`ingest --ranker …`) and allowed explicit Vision AI ingests to carry `XAI_API_KEY` while keeping campaign and local jobs isolated.

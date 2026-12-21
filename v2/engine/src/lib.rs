@@ -1151,12 +1151,34 @@ fn cmd_play(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Spawn a quiet background VA-API seek proxy build for HD/4K clips when not yet cached.
+/// Spawn a quiet background VA-API seek proxy build for >1080p clips when not yet cached.
 pub fn spawn_auto_proxy(src_path: PathBuf, duration: f64, source_key: String, cache: PathBuf) {
-    if cache.join(format!("proxy-{source_key}.mp4")).is_file() {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+    if cache.join(format!("proxy-hd-{source_key}.mp4")).is_file() {
+        return;
+    }
+    let set = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+    if !set
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(source_key.clone())
+    {
         return;
     }
     std::thread::spawn(move || {
+        struct Guard<'a>(&'a Mutex<HashSet<String>>, String);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.1);
+            }
+        }
+        let _guard = Guard(set, source_key.clone());
         let _ = preview::build_clip_proxy(&src_path, duration, &source_key, &cache);
     });
 }

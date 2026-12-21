@@ -1,41 +1,77 @@
 #!/usr/bin/env bash
-# Per-user launcher. Keep the original v1 installation and MIME defaults intact.
+# Formal per-user BotCut installation (launcher, watcher, icon, desktop entry).
 set -euo pipefail
+
 ROOT="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 app="$data/applications"
 icons="$data/icons/hicolor/scalable/apps"
-launcher="$HOME/.local/bin/botcut-v2"
-mkdir -p "$app" "$icons" "$(dirname "$launcher")"
-if [[ -e "$launcher" || -L "$launcher" ]]; then
-    [[ "$(realpath "$launcher")" == "$ROOT/bin/run" ]] || { echo "Another launcher exists at $launcher" >&2; exit 1; }
+bin_dir="$HOME/.local/bin"
+launcher="$bin_dir/botcut"
+watcher="$bin_dir/botcut-watch"
+
+mkdir -p "$app" "$icons" "$bin_dir"
+
+# Remove any legacy per-user botcut-v2 launcher/entry so only BotCut appears.
+if [[ -L "$bin_dir/botcut-v2" ]]; then
+    rm -f "$bin_dir/botcut-v2"
+fi
+rm -f "$app/botcut-v2.desktop" "$icons/botcut-v2.svg"
+
+if [[ -L "$launcher" ]]; then
+    if [[ "$(realpath "$launcher" 2>/dev/null || true)" != "$ROOT/bin/run" ]]; then
+        echo "Another symlink exists at $launcher ($(readlink "$launcher"))" >&2
+        exit 1
+    fi
+elif [[ -e "$launcher" ]]; then
+    echo "Another launcher exists at $launcher" >&2
+    exit 1
 else
     ln -s "$ROOT/bin/run" "$launcher"
 fi
-install -m644 "$ROOT/desktop/botcut-v2.svg" "$icons/botcut-v2.svg"
-tmp="$(mktemp -d)"
-trap 'rm -f "$tmp/botcut-v2.desktop"; rmdir "$tmp"' EXIT
-cat > "$tmp/botcut-v2.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=BotCut v2
-GenericName=Video Editor
-Comment=Make short product demos and marketing videos
-Icon=botcut-v2
-Exec="$launcher" -- %F
-StartupWMClass=botcut-v2
-Terminal=false
-Categories=AudioVideo;Video;AudioVideoEditing;
-Keywords=Video;Recording;Demo;GigaStreamer;Edit;
-MimeType=video/mp4;video/quicktime;video/webm;video/x-matroska;
-EOF
-if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$tmp/botcut-v2.desktop"; fi
-install -m644 "$tmp/botcut-v2.desktop" "$app/botcut-v2.desktop"
-if command -v update-desktop-database >/dev/null; then update-desktop-database "$app"; fi
-echo "Installed $app/botcut-v2.desktop"
-watcher="$HOME/.local/bin/botcut-watch"
-if [[ ! -e "$watcher" && ! -L "$watcher" ]]; then
+
+if [[ -L "$watcher" ]]; then
+    if [[ "$(realpath "$watcher" 2>/dev/null || true)" != "$ROOT/bin/watch-recordings" ]]; then
+        echo "Existing botcut-watch retained. Run $ROOT/bin/watch-recordings directly." >&2
+    fi
+elif [[ ! -e "$watcher" ]]; then
     ln -s "$ROOT/bin/watch-recordings" "$watcher"
-elif [[ "$(realpath "$watcher")" != "$ROOT/bin/watch-recordings" ]]; then
+else
     echo "Existing botcut-watch retained. Run $ROOT/bin/watch-recordings directly." >&2
 fi
+
+install -m644 "$ROOT/desktop/botcut.svg" "$icons/botcut.svg"
+
+tmp="$(mktemp -d)"
+trap 'rm -f "$tmp/botcut.desktop"; rmdir "$tmp"' EXIT
+cat > "$tmp/botcut.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=BotCut
+GenericName=AI Video Editor
+Comment=Make short product demos and marketing videos
+Icon=botcut
+Exec="$launcher" -- %F
+StartupWMClass=botcut
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+Keywords=Video;Recording;Demo;GigaStreamer;Edit;AI;
+MimeType=video/mp4;video/quicktime;video/webm;video/x-matroska;
+EOF
+
+if command -v desktop-file-validate >/dev/null 2>&1; then
+    desktop-file-validate "$tmp/botcut.desktop"
+fi
+install -m644 "$tmp/botcut.desktop" "$app/botcut.desktop"
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$app"
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f "$data/icons/hicolor" || true
+fi
+
+echo "Installed BotCut:"
+echo "  launcher : $launcher -> $ROOT/bin/run"
+echo "  watcher  : $watcher -> $ROOT/bin/watch-recordings"
+echo "  desktop  : $app/botcut.desktop"
+echo "  icon     : $icons/botcut.svg"

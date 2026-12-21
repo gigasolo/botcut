@@ -1,6 +1,6 @@
 # BotCut
 
-**Native GPUI video editor (v2)** · Run `v2/bin/build`, then `v2/bin/install-desktop`. Open **BotCut v2** from the app launcher or run `botcut-v2` and drop a screen recording. See the [v2 guide](v2/SCHEMA.md) for local speech recognition, the review workflow, export and playback checks. GStreamer plays source video against mastered audio. Use **Edit brief → Create new cut** to save a new numbered version. The [product review](docs/gtm-review.md) explains the original failures and the release criteria.
+**Native GPUI video editor** · Run `bin/install` (builds release binaries and installs `~/.local/bin/botcut`, `~/.local/bin/botcut-watch`, and the **BotCut** desktop entry; run `bin/uninstall` to remove). Open **BotCut** from the app launcher or run `botcut` and drop a screen recording. See the [BotCut guide](v2/SCHEMA.md) for local speech recognition, the review workflow, export and playback checks. GStreamer plays source video against mastered audio. Use **Edit brief → Create new cut** to save a new numbered version. The [product review](docs/gtm-review.md) explains the original failures and the release criteria.
 
 For multiple openings, choose **Edit brief → More options → Try all**. The same panel offers reversible framing, wait trimming, fades and local text masks. [Read the editing guide](v2/SCHEMA.md#direct-a-cut) and [Phase 8 and 9 review decisions](docs/phase-8-9.md).
 

@@ -483,7 +483,7 @@ fn main() -> Result<()> {
         .run(move |cx: &mut App| {
             cx.open_window(
                 WindowOptions {
-                    app_id: Some("botcut-v2".into()),
+                    app_id: Some("botcut".into()),
                     titlebar: Some(TitlebarOptions {
                         title: Some("BotCut".into()),
                         ..Default::default()

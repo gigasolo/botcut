@@ -506,8 +506,11 @@ fn main() -> Result<()> {
                         }
                         cx.spawn_in(window, async move |this, cx| {
                             loop {
+                                let playing = this
+                                    .read_with(cx, |v: &Studio, _| v.playing)
+                                    .unwrap_or(false);
                                 cx.background_executor()
-                                    .timer(Duration::from_millis(15))
+                                    .timer(Duration::from_millis(if playing { 8 } else { 15 }))
                                     .await;
                                 if this
                                     .update_in(cx, |v: &mut Studio, w, cx| v.tick(w, cx))

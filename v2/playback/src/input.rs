@@ -461,7 +461,13 @@ impl Studio {
             0 => "Describe what this cut should show…",
             1 => "30",
             2 => "e.g. GigaStreamer v0.8.0",
-            3 => "Ask BotCut… e.g. Remove fillers, Cut pricing, Start earlier",
+            3 => {
+                if self.panel == Panel::Moments {
+                    "Ask BotCut to edit… (Enter)"
+                } else {
+                    "Ask BotCut… e.g. Remove fillers, Cut pricing"
+                }
+            }
             4 => "Top bar headline (optional)…",
             5 => "Brand name (optional)…",
             6 => "Type value and press Enter…",
@@ -513,12 +519,13 @@ impl Studio {
             .cursor_text()
             .bg(rgb(0x121210))
             .text_size(px(14.))
-            .p_2()
+            .px_2p5()
+            .py_1p5()
             .min_h(px(if multiline_box { 60. } else { 36. }))
             .flex_none()
             .border_1()
             .rounded_md()
-            .border_color(rgb(if active { 0x7393ff } else { 0x54524b }))
+            .border_color(rgb(if active { 0x7393ff } else { 0x3a3934 }))
             .when(multiline_box, |d| {
                 d.max_h(px(112.))
                     .overflow_y_scroll()
@@ -551,7 +558,7 @@ impl Studio {
                                 let pos = paint_layout
                                     .position_for_index(caret_index)
                                     .unwrap_or_else(|| {
-                                        point(bounds.origin.x + px(8.), bounds.origin.y + px(8.))
+                                        point(bounds.origin.x + px(10.), bounds.origin.y + px(6.))
                                     });
                                 #[allow(deprecated)]
                                 window.paint_quad(fill(

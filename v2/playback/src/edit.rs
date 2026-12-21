@@ -246,14 +246,14 @@ impl Studio {
         self.p = p;
         self.refresh_thumbs();
         self.record_recent(&self.file.clone());
-        // Quietly build VA-API 960px seek proxies in the background for HD/4K clips when uncached
+        // Quietly build VA-API 1080p HD seek proxies in the background for >1080p clips when uncached
         if let Some(cache_dir) = self.p["preview_audio"]
             .as_str()
             .and_then(|s| Path::new(s).parent())
             .map(Path::to_path_buf)
         {
             for c in list(&self.p["clips"]) {
-                if num(&c["width"]) >= 1920. {
+                if num(&c["width"]) > 1920. {
                     let id_key = c["id"].to_string();
                     if let Some(fp) = self.p["story"]["sources"][&id_key].as_str() {
                         botcut_engine::spawn_auto_proxy(

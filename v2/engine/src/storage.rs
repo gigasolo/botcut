@@ -173,6 +173,7 @@ fn collect_protected(p: &Project, cache: &Path) -> HashSet<PathBuf> {
     for fp in p.story.sources.values() {
         protect(cache.join(format!("{fp}-a0.wav")));
         protect(cache.join(format!("proxy-{fp}.mp4")));
+        protect(cache.join(format!("proxy-hd-{fp}.mp4")));
     }
     if !p.story.music_source.is_empty() {
         protect(cache.join(format!("music-{}.wav", p.story.music_source)));
@@ -328,5 +329,18 @@ mod tests {
         assert!(!stale_preview.exists(), "stale preview should be evicted");
         assert!(!stale_join.exists(), "stale join should be evicted");
         assert!(newer_span.is_file(), "newest span fits within budget");
+    }
+
+    #[test]
+    fn prune_cache_preserves_hd_proxy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        let hd_proxy = cache.join("proxy-hd-fp1.mp4");
+        fs::write(&hd_proxy, vec![0u8; 400]).unwrap();
+        let mut p = Project::default();
+        p.story.sources.insert(0, "fp1".into());
+        let removed = prune_cache(&p, cache, 0, 0);
+        assert_eq!(removed, 0);
+        assert!(hd_proxy.is_file(), "active HD proxy must be kept");
     }
 }

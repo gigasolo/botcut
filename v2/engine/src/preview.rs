@@ -2,13 +2,14 @@
 use crate::{edl::Project, events, media, storage, story};
 use std::{fs, path::Path, process::Command};
 
-/// Build a 960px VA-API (or CPU fallback) seek proxy atomically into `cache` for a single clip
-/// without taking a project lock, safe to run in the background right after project load/ingest.
+/// Build a 1080p HD (up to 1920px) VA-API (or CPU fallback) seek proxy atomically into `cache`
+/// for a single clip without taking a project lock, safe to run in the background right after
+/// project load/ingest.
 pub fn build_clip_proxy(src_path: &Path, duration: f64, source_key: &str, cache: &Path) -> bool {
     if source_key.len() != 64 || !src_path.is_file() || fs::create_dir_all(cache).is_err() {
         return false;
     }
-    let dest = cache.join(format!("proxy-{source_key}.mp4"));
+    let dest = cache.join(format!("proxy-hd-{source_key}.mp4"));
     if dest.is_file() {
         return true;
     }
@@ -36,13 +37,13 @@ pub fn build_clip_proxy(src_path: &Path, duration: f64, source_key: &str, cache:
                 "0:V:0",
                 "-an",
                 "-vf",
-                "scale_vaapi=w=960:h=-2:format=nv12",
+                "scale_vaapi=w='min(1920,iw)':h=-2:format=nv12",
                 "-fps_mode",
                 "passthrough",
                 "-c:v",
                 "h264_vaapi",
                 "-qp",
-                "22",
+                "18",
                 "-g",
                 "12",
                 "-bf",
@@ -71,7 +72,7 @@ pub fn build_clip_proxy(src_path: &Path, duration: f64, source_key: &str, cache:
                 "0:V:0",
                 "-an",
                 "-vf",
-                "scale=960:-2:flags=fast_bilinear,setsar=1",
+                "scale='min(1920,iw)':-2:flags=lanczos,setsar=1",
                 "-fps_mode",
                 "passthrough",
                 "-c:v",
@@ -81,7 +82,7 @@ pub fn build_clip_proxy(src_path: &Path, duration: f64, source_key: &str, cache:
                 "-preset",
                 "veryfast",
                 "-crf",
-                "21",
+                "18",
                 "-g",
                 "12",
                 "-bf",
@@ -122,7 +123,7 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
         .filter(|c| p.timeline.iter().any(|s| s.video_clip_id == c.id))
     {
         let key = &p.story.sources[&c.id];
-        let dest = cache.join(format!("proxy-{key}.mp4"));
+        let dest = cache.join(format!("proxy-hd-{key}.mp4"));
         if dest.exists() || !seen.insert(key.clone()) {
             continue;
         }
@@ -150,13 +151,13 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
                     "0:V:0",
                     "-an",
                     "-vf",
-                    "scale_vaapi=w=960:h=-2:format=nv12",
+                    "scale_vaapi=w='min(1920,iw)':h=-2:format=nv12",
                     "-fps_mode",
                     "passthrough",
                     "-c:v",
                     "h264_vaapi",
                     "-qp",
-                    "22",
+                    "18",
                     "-g",
                     "12",
                     "-bf",
@@ -185,7 +186,7 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
                     "0:V:0",
                     "-an",
                     "-vf",
-                    "scale=960:-2:flags=fast_bilinear,setsar=1",
+                    "scale='min(1920,iw)':-2:flags=lanczos,setsar=1",
                     "-fps_mode",
                     "passthrough",
                     "-c:v",
@@ -195,7 +196,7 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
                     "-preset",
                     "veryfast",
                     "-crf",
-                    "19",
+                    "18",
                     "-g",
                     "12",
                     "-bf",

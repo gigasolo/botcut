@@ -17,6 +17,7 @@ use std::{
 #[derive(Clone)]
 struct Shot {
     path: String,
+    source_width: u32,
     start: u64,
     end: u64,
     source: u64,
@@ -39,6 +40,8 @@ fn shots(p: &Value) -> Result<Vec<Shot>> {
             .context("Unknown video source")?;
         let mut path = c["path"].as_str().context("Missing file")?.to_owned();
         ensure!(Path::new(&path).is_file(), "Source missing · {path}");
+        let src_w = c["width"].as_f64().unwrap_or(960.).max(1.);
+        let source_width = (src_w.round() as u32).max(2);
         let mut scale = 1.;
         if let Some(key) = p["story"]["sources"][c["id"].to_string()]
             .as_str()
@@ -48,10 +51,10 @@ fn shots(p: &Value) -> Result<Vec<Shot>> {
                 .as_str()
                 .and_then(|s| Path::new(s).parent())
             {
-                let proxy = dir.join(format!("proxy-{key}.mp4"));
+                let proxy = dir.join(format!("proxy-hd-{key}.mp4"));
                 if proxy.is_file() {
                     path = proxy.display().to_string();
-                    scale = 960. / c["width"].as_f64().unwrap_or(960.).max(1.);
+                    scale = src_w.min(1920.) / src_w;
                 }
             }
         }
@@ -125,6 +128,7 @@ fn shots(p: &Value) -> Result<Vec<Shot>> {
                 && !out.is_empty()
                 && ns(&s["video_end"]).saturating_sub(ns(&s["video_start"])) >= 1_000_000_000,
             path,
+            source_width,
             start: ns(&s["timeline_start"]),
             end: ns(&s["timeline_end"]),
             source: ns(&s["video_start"]),
@@ -162,18 +166,24 @@ struct Decoder {
     sink: AppSink,
     next: Option<gst::Sample>,
     shot: Shot,
-    still: Option<image::RgbaImage>,
+    still: Option<(std::path::PathBuf, image::RgbaImage)>,
 }
 impl Decoder {
     fn open(s: &Shot, t: u64) -> Result<Self> {
         let pipe = playbin(&s.path, "video")?;
         pipe.0
             .set_property("audio-sink", gst::ElementFactory::make("fakesink").build()?);
+        let target_w = ((s.source_width.min(1920) & !1).max(2)) as i32;
+        let scale_el = gst::ElementFactory::make("videoscale")
+            .property_from_str("method", "lanczos")
+            .property("n-threads", 2u32)
+            .build()?;
+        let convert = gst::ElementFactory::make("videoconvert").build()?;
         let sink = AppSink::builder()
             .caps(
                 &gst::Caps::builder("video/x-raw")
                     .field("format", "BGRA")
-                    .field("width", 960i32)
+                    .field("width", target_w)
                     .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
                     .build(),
             )
@@ -181,7 +191,15 @@ impl Decoder {
             .drop(false)
             .sync(false)
             .build();
-        pipe.0.set_property("video-sink", &sink);
+        let bin = gst::Bin::new();
+        bin.add_many([&scale_el, &convert, sink.upcast_ref()])?;
+        gst::Element::link_many([&scale_el, &convert, sink.upcast_ref()])?;
+        let sink_pad = scale_el
+            .static_pad("sink")
+            .context("Missing videoscale sink pad")?;
+        let ghost = gst::GhostPad::with_target(&sink_pad)?;
+        bin.add_pad(&ghost)?;
+        pipe.0.set_property("video-sink", &bin);
         if s.crop != [0; 4] {
             let [left, right, top, bottom] = s.crop;
             let crop = gst::ElementFactory::make("videocrop")
@@ -209,7 +227,9 @@ impl Decoder {
     fn jump(&mut self, s: &Shot, t: u64) -> Result<()> {
         self.first = true;
         self.shot = s.clone();
-        self.still = None;
+        if self.still.as_ref().map(|(p, _)| p) != s.hold.as_ref() {
+            self.still = None;
+        }
         seek(&self.pipe, s.source + t.saturating_sub(s.start))?;
         self.pipe.0.set_state(State::Playing)?;
         let sample = self
@@ -228,14 +248,18 @@ impl Decoder {
                 .context("Missing video format")?;
             let w = fmt.get::<i32>("width")? as u32;
             let h = fmt.get::<i32>("height")? as u32;
-            if self.still.is_none() {
+            let cached = self
+                .still
+                .as_ref()
+                .is_some_and(|(p, img)| p == path && img.width() == w && img.height() == h);
+            if !cached {
                 let mut still = image::open(path)?
                     .resize_exact(w, h, image::imageops::FilterType::Triangle)
                     .into_rgba8();
                 for p in still.pixels_mut() {
                     p.0.swap(0, 2)
                 }
-                self.still = Some(still);
+                self.still = Some((path.clone(), still));
             }
         }
         self.next = Some(sample);
@@ -307,7 +331,7 @@ impl Decoder {
         }
         let elapsed = stamp.saturating_sub(self.shot.source);
         let duration = crate::transitions::DISSOLVE_MS * 1_000_000;
-        if let Some(still) = self.still.as_ref().filter(|_| elapsed < duration) {
+        if let Some((_, still)) = self.still.as_ref().filter(|_| elapsed < duration) {
             let alpha = (elapsed * 256 / duration) as u32;
             for (a, b) in image.as_mut().iter_mut().zip(still.as_raw()) {
                 *a = (((*a as u32) * alpha + (*b as u32) * (256 - alpha)) >> 8) as u8;
@@ -316,9 +340,10 @@ impl Decoder {
         if self.shot.black {
             let t = elapsed.min((self.shot.end - self.shot.start).saturating_sub(elapsed));
             if t < duration {
+                let factor = (t * 256 / duration) as u16;
                 for px in image.pixels_mut() {
                     for v in &mut px.0[..3] {
-                        *v = (*v as u64 * t / duration) as u8
+                        *v = ((*v as u16 * factor) >> 8) as u8
                     }
                 }
             }
@@ -493,10 +518,13 @@ fn run(p: Value, silent: bool, rx: mpsc::Receiver<Control>, out: &Mutex<Display>
         if new_shot && index + 1 < list.len() {
             new_shot = false;
             let next_shot = &list[index + 1];
-            // Only spin up a standby decoder when the following shot changes source or crop;
-            // same-file same-crop cuts reuse the active decoder directly without pipeline churn.
-            let needs_standby =
-                next_shot.path != dec.shot.path || next_shot.crop != dec.shot.crop;
+            // Pre-warm a standby decoder when the following shot changes source, crop,
+            // or jumps non-contiguously in source time (>50ms) so cuts never stall playback.
+            let dec_source_end = dec.shot.source + dec.shot.end.saturating_sub(dec.shot.start);
+            let non_contiguous = next_shot.source.abs_diff(dec_source_end) > 50_000_000;
+            let needs_standby = next_shot.path != dec.shot.path
+                || next_shot.crop != dec.shot.crop
+                || non_contiguous;
             if needs_standby && standby.is_none() {
                 let s = next_shot.clone();
                 let flag = Arc::new(AtomicBool::new(false));

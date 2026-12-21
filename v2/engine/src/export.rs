@@ -1161,6 +1161,7 @@ pub(super) fn render(
         crate::storage::publish(&srt, captions.as_bytes(), replace)
             .map_err(|e| format!("MP4 saved. Subtitle save failed. {e}"))?;
     }
+    crate::storage::prune_cache(project, cache_dir, 1_500_000_000, 7 * 86400);
     Ok(())
 }
 

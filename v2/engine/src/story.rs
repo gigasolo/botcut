@@ -1532,6 +1532,7 @@ pub fn finish(p: &mut Project, cache: &Path) -> Result<(), String> {
     }
     p.preview_audio = preview.to_string_lossy().into_owned();
     storage::check_sources(p)?;
+    storage::prune_cache(p, cache, 1_500_000_000, 7 * 86400);
     Ok(())
 }
 

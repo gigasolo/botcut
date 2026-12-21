@@ -60,6 +60,8 @@ enum Prompt {
     Preset,
     Campaign(bool),
     Replace(usize),
+    Music,
+    Broll,
     Project,
     Correct(usize, usize),
 }
@@ -98,6 +100,7 @@ enum Intent {
     Optimize,
     Show(bool),
     Prompt(Prompt),
+    ClearMusic,
     InlineSubmit,
     InlineCancel,
     TrimEdge(usize, bool, i32),

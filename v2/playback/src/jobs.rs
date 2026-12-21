@@ -37,6 +37,13 @@ pub struct Request {
 }
 // Studio requests put the trusted operation and revision before user text.
 fn hosted(args: &[String]) -> bool {
+    if args.first().is_some_and(|s| s == "ingest") {
+        // open_checked() places --ranker <val> immediately before --out <project>
+        return args.len() >= 4
+            && args[args.len() - 4] == "--ranker"
+            && args[args.len() - 3] == "vision"
+            && args[args.len() - 2] == "--out";
+    }
     args.first().is_some_and(|s| s == "direct")
         && (args.get(4).is_some_and(|s| s == "--ask") && args.get(5).is_some_and(|s| s == "grok")
             || args.get(4).is_some_and(|s| s != "--ask")
@@ -55,7 +62,19 @@ fn explicit_hosted_only() {
     let check = |s: &str| hosted(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>());
     assert!(check("direct file --revision rev --ask grok request"));
     assert!(check(
+        "direct file --revision rev --new-cut --ranker vision --seconds 30"
+    ));
+    assert!(check(
         "direct file --revision rev --new-cut --review-timing --seconds 90"
+    ));
+    assert!(check(
+        "ingest clip.mp4 --mode demo --stt auto --ranker vision --out proj.edl.json"
+    ));
+    assert!(!check(
+        "ingest clip.mp4 --mode demo --stt auto --ranker local --out proj.edl.json"
+    ));
+    assert!(!check(
+        "ingest --ranker vision --mode demo --out proj.edl.json"
     ));
     assert!(!check(
         "direct file --revision rev --ask huey --review-timing"

@@ -44,8 +44,8 @@ fn usage() {
     eprintln!(
         "BotCut v2 Engine (pure Rust)\n\n\
          Usage:\n\
-         \x20 botcut-engine ingest <file1> [file2 ...] --out <project.edl.json> [--mode demo|update|cleanup] [--brief TEXT] [--seconds N] [--reference VERSION] [--transcript FILE] [--stt local|vad|superwhisper|xai] [--cloud-director] [--edit light|tight] [--motion subtle|off] [--broll <file>] [--music <file>] [--prompt \"...\"]\n\
-         \x20 botcut-engine direct <project.edl.json> [--new-cut | --switch-cut N | --ask local|huey|duey|grok TEXT] [--strategy balanced|action|benefit|all] [--review-timing] [--voice original|speech] [--caption-style classic|bold|words] [--screen frame,waits,dissolve,black,redact|off] [--pointer-track FILE] [--ranker local|auto|huey|duey] [--edit light|tight] [--motion subtle|off] [--mode demo|update|cleanup] [--brief TEXT] [--seconds N] [--reference VERSION] [--replace-shot INDEX FILE] [--cloud-director] [--rebuild-only] [--prompt \"...\"] [--pacing 0.0..1.0] [--energy 0.0..1.0] [--polish 0.0..1.0] [--look clean|cinema|social]\n\
+         \x20 botcut-engine ingest <file1> [file2 ...] --out <project.edl.json> [--mode demo|update|cleanup] [--brief TEXT] [--seconds N] [--reference VERSION] [--transcript FILE] [--stt local|vad|superwhisper|xai] [--ranker local|vision|auto|huey|duey] [--cloud-director] [--edit light|tight] [--motion subtle|off] [--broll <file>] [--music <file>] [--prompt \"...\"]\n\
+         \x20 botcut-engine direct <project.edl.json> [--new-cut | --switch-cut N | --ask local|huey|duey|grok TEXT] [--strategy balanced|action|benefit|all] [--review-timing] [--voice original|speech] [--caption-style classic|bold|words] [--headline TEXT] [--brand TEXT] [--screen studio,frame,waits,dissolve,black,redact|off] [--pointer-track FILE] [--ranker local|vision|auto|huey|duey] [--music FILE] [--broll FILE] [--edit light|tight] [--motion subtle|off] [--mode demo|update|cleanup] [--brief TEXT] [--seconds N] [--reference VERSION] [--replace-shot INDEX FILE] [--cloud-director] [--rebuild-only] [--prompt \"...\"] [--pacing 0.0..1.0] [--energy 0.0..1.0] [--polish 0.0..1.0] [--look clean|cinema|social]\n\
          \x20 botcut-engine export <project.edl.json> --out <movie.mp4> [--captions] [--reviewed-masks] [--replace]\n\
          \x20 botcut-engine play <project.edl.json>"
     );
@@ -569,6 +569,7 @@ fn cmd_direct(args: &[String]) -> Result<(), String> {
     let mut switch = None;
     let mut revision_checked = false;
     let mut edited = false;
+    let mut music_changed = false;
     let original = project.clone();
     let previous_waits = project.story.screen.waits;
     let previous_frame = project.story.screen.frame;
@@ -715,6 +716,107 @@ fn cmd_direct(args: &[String]) -> Result<(), String> {
                 i += 1;
                 let path = abs_path(Path::new(args.get(i).ok_or("Missing replacement video")?));
                 story::replace_shot(&mut project, index, &path, &cache_dir)?;
+            }
+            "--music" => {
+                music_changed = true;
+                i += 1;
+                let raw = args.get(i).ok_or("Missing music path")?;
+                if raw.trim().is_empty() {
+                    project.music_path.clear();
+                    project.story.music_source.clear();
+                    project.story.summary = "Removed background music.".into();
+                } else {
+                    let mp = abs_path(Path::new(raw));
+                    let _ = media::probe_audio_duration(&mp)?;
+                    project.music_path = mp.to_string_lossy().into_owned();
+                    project.story.music_source = storage::identity(&mp)?;
+                    let name = mp
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("music");
+                    project.story.summary = format!("Added background music · {name}");
+                }
+            }
+            "--broll" => {
+                edited = true;
+                i += 1;
+                let raw = args.get(i).ok_or("Missing B-roll video path")?;
+                let abs = abs_path(Path::new(raw));
+                let info = media::probe(&abs)?;
+                if info.width == 0 || info.height == 0 || info.duration < 1.0 {
+                    return Err("Choose a video clip at least 1 second long for B-roll.".into());
+                }
+                let clip_id = project.clips.iter().map(|c| c.id + 1).max().unwrap_or(0);
+                let name = abs
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("broll.mp4")
+                    .to_string();
+                let bclip = Clip {
+                    id: clip_id,
+                    path: abs.to_string_lossy().into_owned(),
+                    name: name.clone(),
+                    role: "broll".into(),
+                    duration: info.duration,
+                    width: info.width,
+                    height: info.height,
+                    fps: info.fps,
+                    sync_of: -1,
+                    sync_offset: 0.0,
+                    sync_confidence: 0.0,
+                    eye_x: 0.50,
+                    eye_y: 0.34,
+                    rms_db: -60.0,
+                    waveform: vec![0.0; 160],
+                };
+                project
+                    .story
+                    .sources
+                    .insert(clip_id, storage::identity(&abs)?);
+                project.clips.push(bclip.clone());
+                events::stage(&format!("Slicing B-roll beats for {name}"));
+                let next_beat = project.broll_beats.iter().map(|b| b.id + 1).max().unwrap_or(0);
+                let beats = media::slice_broll(&bclip, &cache_dir, next_beat)?;
+                let added_beats = beats.len();
+                project.broll_beats.extend(beats);
+                let mut placed = vision_director::auto_lay_broll(&mut project);
+                // On very short 2-line cuts where interior-only placement skips everything,
+                // cover one non-opening, non-pinned line if a freshly added beat fits cleanly.
+                if placed == 0 && added_beats > 0 {
+                    let kept: Vec<usize> = project
+                        .lines
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, l)| l.keep)
+                        .map(|(idx, _)| idx)
+                        .collect();
+                    if kept.len() >= 2 {
+                        for &idx in kept.iter().skip(1) {
+                            let line = &project.lines[idx];
+                            let dur = line.end - line.start;
+                            if line.broll_beat_id >= 0
+                                || project.story.pinned.contains(&line.id)
+                                || dur < 1.2
+                            {
+                                continue;
+                            }
+                            if let Some(beat) = project
+                                .broll_beats
+                                .iter()
+                                .find(|b| b.clip_id == clip_id && (b.end - b.start) >= dur)
+                            {
+                                project.lines[idx].broll_beat_id = beat.id as i64;
+                                placed = 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+                project.story.summary = if placed > 0 {
+                    format!("Added B-roll ({name}) · placed across {placed} moment(s)")
+                } else {
+                    format!("Added B-roll ({name} · {added_beats} beats ready — use Replace on a moment to place)")
+                };
             }
             "--edits" => {
                 i += 1;
@@ -864,7 +966,7 @@ fn cmd_direct(args: &[String]) -> Result<(), String> {
         project = original;
         project.change_cut(switch)?;
     } else if new_cut {
-        if edited {
+        if edited || music_changed {
             return Err("Create a cut separately from manual edits.".into());
         }
         let mut archived = original;
@@ -916,6 +1018,8 @@ fn cmd_direct(args: &[String]) -> Result<(), String> {
                 }
             }
             screen::frame(&mut project);
+            story::compile(&mut project)?;
+        } else if music_changed && !edited && !picture_only {
             story::compile(&mut project)?;
         } else {
             director::rebuild_timeline(&mut project)?

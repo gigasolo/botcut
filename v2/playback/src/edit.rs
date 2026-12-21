@@ -135,6 +135,7 @@ impl Studio {
             return Ok(());
         }
         let project = unique(src, "botcut")?;
+        let default_ranker = self.default_ranker().to_owned();
         let mut args = vec!["ingest".to_owned()];
         args.extend(files.iter().map(|p| path(p)));
         args.extend([
@@ -147,9 +148,11 @@ impl Studio {
                 "auto"
             }
             .into(),
-            "--out".into(),
-            path(&project),
         ]);
+        if default_ranker != "local" {
+            args.extend(["--ranker".into(), default_ranker]);
+        }
+        args.extend(["--out".into(), path(&project)]);
         self.start(Request {
             args,
             project,
@@ -673,6 +676,20 @@ impl Studio {
             Prompt::Replace(_) => {
                 cmd.args(["--file-selection", "--title=Choose replacement video"]);
             }
+            Prompt::Music => {
+                cmd.args([
+                    "--file-selection",
+                    "--title=Choose background music",
+                    "--file-filter=Audio & video | *.mp3 *.wav *.m4a *.aac *.flac *.ogg *.opus *.mp4 *.mkv",
+                ]);
+            }
+            Prompt::Broll => {
+                cmd.args([
+                    "--file-selection",
+                    "--title=Choose B-roll video clip",
+                    "--file-filter=Video files | *.mp4 *.mov *.mkv *.webm",
+                ]);
+            }
         }
         let (tx, rx) = mpsc::channel();
         self.dialog = Some(rx);
@@ -760,6 +777,16 @@ impl Studio {
             Prompt::Replace(i) => {
                 let mut r = self.request("direct", "Replacing picture".into());
                 r.args.extend(["--replace-shot".into(), i.to_string(), s]);
+                self.start(r)
+            }
+            Prompt::Music => {
+                let mut r = self.request("direct", "Adding background music".into());
+                r.args.extend(["--music".into(), s]);
+                self.start(r)
+            }
+            Prompt::Broll => {
+                let mut r = self.request("direct", "Adding B-roll".into());
+                r.args.extend(["--broll".into(), s]);
                 self.start(r)
             }
             Prompt::Correct(i, j) => self.word(i, j, Some(s)),
@@ -918,6 +945,11 @@ impl Studio {
                 }
             }
             A::Prompt(k) => self.prompt(k),
+            A::ClearMusic => {
+                let mut r = self.request("direct", "Removing background music".into());
+                r.args.extend(["--music".into(), String::new()]);
+                return self.start(r);
+            }
             A::InlineCancel => {
                 self.inline_prompt = None;
                 self.field = None;
